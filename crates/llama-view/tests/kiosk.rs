@@ -10,7 +10,9 @@ use std::time::Duration;
 
 #[test]
 fn kiosk_waits_for_a_missing_source_instead_of_exiting() {
-    let dir = std::env::temp_dir().join(format!("llama-view-kiosk-{}", std::process::id()));
+    // The waiting line is painted into an 80-column pane when stdout is not
+    // a terminal. A long temp directory would clip the device path.
+    let dir = std::env::temp_dir().join(format!("k{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     // Never created: opening it fails with ENOENT, the condition #104 is for.
     let missing = dir.join("vcsa11");

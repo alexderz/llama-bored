@@ -11,8 +11,8 @@
 //!   Kraken's vendor id (1e71), NVML, llama API paths or `https://`; the
 //!   only `/dev` path is `/dev/vcsa11`, in `source.rs`;
 //! - file reads only in `config.rs` (the `--config` argument) and
-//!   `source.rs` (vcsa11, the grid file, the font, machine-id: read-only,
-//!   `O_NOFOLLOW`);
+//!   `source.rs` (vcsa11, the grid file, the font, machine-id, and
+//!   llama-watch's config: read-only, `O_NOFOLLOW`, size-capped);
 //!   no file writes anywhere;
 //! - one process spawn: `Command::new` once, in `encoder.rs`, with
 //!   `env_clear()` and the pinned argument vector (the startup probe and
@@ -49,6 +49,10 @@ const ALLOWED_PATH_LITERALS: &[&str] = &[
     "/usr/local/share/llama-bored",
     "/usr/bin/ffmpeg",
     "/run/llama-watch-grid/grid",
+    // `check` and `run` read llama-watch's config. The open is in `source.rs`
+    // (`O_NOFOLLOW`, size-capped). The path literal lives in `config.rs` as
+    // `WATCH_CONFIG_PATH`.
+    "/etc/llama-bored/watch.toml",
 ];
 const DEPENDENCIES: &[&str] = &[
     "llama-core",

@@ -206,7 +206,8 @@ you continue.
 ```sh
 git clone https://github.com/alexderz/llama-bored "$REPO"     # skip if a clean clone exists
 cd "$REPO"
-git switch main
+git fetch origin
+git switch --detach origin/main
 git status --porcelain                      # must print nothing
 scripts/check.sh
 ```
@@ -218,8 +219,25 @@ HEAD, binary hashes). If it fails, **STOP** and report the failing step. Do not
 patch the code.
 
 **Why the tree must stay clean.** `install.sh` is an automatic provenance
-anchor. It installs only if the tree is clean, HEAD is contained in the release
-branch `main`, and the staged binaries match the hashes `check.sh` recorded.
+anchor. It installs only if the tree is clean, HEAD is an ancestor of the
+published `origin/main` tip (read-only `ls-remote`, and
+`refs/remotes/origin/main` equals that tip), and the staged binaries match
+the hashes `check.sh` recorded. When `/etc/llama-bored/allowed_signers`
+exists, that tip's SSH signature must verify. A symlink there is refused,
+and the file and its parent must be root-owned and not group- or
+world-writable. A local `refs/heads/main` is not the anchor. Section 4
+copies this clone into a root-owned directory. That copy, its ancestors,
+the `target/` directory, `target/check-provenance.txt`, and the files
+inside `scripts/`, `packaging/`, `target/release/`, and `.git/` must be
+root-owned, not symlinks, and not group- or world-writable. `.git` must
+be a real directory. A named-user or named-group POSIX write ACL is
+refused. On a root-owned sticky `TMPDIR` leaf, mirrored `group::` and
+`other::` lines are allowed. The review ignores the installing user's
+gitconfig and refuses `refs/replace`, a gitfile, `commondir`, grafts,
+alternates, `.git/config.worktree`, `[include]` or `[includeIf]`, or a
+repo `sshCommand`, `insteadOf`, `worktree`, or `worktreeConfig`. This
+does not protect against a fully
+compromised root, or a compromised origin that holds a trusted signing key.
 Root never runs git or cargo; a review step runs as `BUILD_USER`. So from here
 until the install finishes, **do not edit, commit, pull or rebuild anything in
 the clone.** If you must change something, start this section again.
@@ -325,7 +343,7 @@ installing.
    prompt text) on TCP 19477 to the networks you allow. Which network or
    Prometheus host should reach it?" Write it from the example with
    `allow = ["<their CIDR>", "127.0.0.1/32"]` (host bits zero, no /0). The
-   shipped `192.168.0.0/16` is only an example. The unit keeps the kernel's
+   shipped allowlist is `127.0.0.1/32`. Add the Prometheus host. The unit keeps the kernel's
    copy of the same list: after installing, add a drop-in with
    `systemctl edit llama-metrics`:
    ```ini
@@ -347,12 +365,31 @@ installing.
 
 1. Cooling snapshot **(user)**:
    `scripts/cooling-snapshot.sh | tee -a "$LOG/cooling.txt"`.
-2. Run the installer through sudo from `BUILD_USER`, from the clone:
-   `sudo scripts/install.sh`, or `sudo scripts/install.sh --enable-light`
-   if the human wants llama-light enabled for boot (it is never started).
-   It needs `SUDO_USER` to name the repo owner and refuses a bare root shell.
-   If you only have a root shell, the equivalent is
-   `env SUDO_USER="$BUILD_USER" "$REPO"/scripts/install.sh`.
+2. Copy the built tree into a root-owned directory the installing user
+   cannot write, then run that copy. `install.sh` refuses the user clone.
+   Every path it trusts (the tree, its ancestors, the `target/` directory,
+   `target/check-provenance.txt`, and the files inside `scripts/`,
+   `packaging/`, `target/release/`, and `.git/`) must be root-owned, not a
+   symlink, and not group- or world-writable. `.git` must be a real
+   directory. A named-user or named-group write ACL is refused;
+   `setfacl -R -b` clears one that `cp -a` kept. `TMPDIR`, if set, must be
+   root-owned (a sticky directory such as `/tmp` is accepted, including the
+   `group::` and `other::` lines getfacl prints for that mode).
+
+   ```sh
+   sudo install -d -o root -g root -m 0755 /usr/local/src
+   sudo cp -a --no-preserve=ownership "$REPO" /usr/local/src/llama-bored
+   sudo chmod -R go-w /usr/local/src/llama-bored
+   sudo setfacl -R -b /usr/local/src/llama-bored
+   sudo /usr/local/src/llama-bored/scripts/install.sh
+   ```
+
+   Add `--enable-light` when the human wants llama-light enabled for boot
+   (it is never started). The installer needs `SUDO_USER` and refuses a bare
+   root shell. If you only have a root shell, the equivalent of the last
+   command is
+   `env SUDO_USER="$BUILD_USER" /usr/local/src/llama-bored/scripts/install.sh`.
+   Do not edit the copied tree after `check.sh`.
 3. **Read the whole output.** Copy the block starting
    `install.sh: how to roll back` into `$LOG/rollback-<date>.txt` and tell the
    human where it is. On failure the installer prints the rollback and also
@@ -523,7 +560,7 @@ config: `targets: ["<this-host>:19477"]`, job name `llamabored`.
 |---|---|
 | Any cooling anomaly | Rule 5: `systemctl stop kraken-lcd`, report, stop |
 | `/var/lib/kraken-lcd/halted` exists | Do not clear it. Show the human its contents; they decide and run `kraken-lcd clear-halt`. A pump latch may clear itself after 10 minutes of normal pump operation |
-| `install.sh` refuses the tree or provenance | `git status`, `git switch main`, re-run `scripts/check.sh`, and install without touching the tree in between |
+| `install.sh` refuses the tree or provenance | In the user clone: `git fetch origin`, `git status`, `git switch --detach origin/main`, re-run `scripts/check.sh`. Copy again with `sudo cp -a --no-preserve=ownership` into a root-owned directory such as `/usr/local/src/llama-bored`, `sudo chmod -R go-w`, and `sudo setfacl -R -b` if a named-user write ACL remains. Install with `sudo /usr/local/src/llama-bored/scripts/install.sh` without touching that tree in between |
 | `ROLLBACK_PENDING` exists | Show it to the human, run it with their OK, then retry |
 | Watcher fails to start | `journalctl -u llama-watch -b`. Usually a `watch.toml` value out of range; fix it and restart |
 | Writer logs "no NZXT Kraken Z LCD" | Re-run preflight step 2 |

@@ -13,7 +13,10 @@ use llama_core::log::{self, Priority};
 use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
 use sd_notify::NotifyState;
 
-use crate::config::{self, Config, Font, Source};
+use crate::config::{
+    self, Config, Font, Source, StreamTextGate, WATCH_CONFIG_PATH, gate_stream_text,
+    inspect_watch_show_text,
+};
 use crate::discovery::{self, Advert};
 use crate::dlna::Device;
 use crate::encoder::{self, Codec, Encoder, Settings};
@@ -117,7 +120,7 @@ fn summary(config: &Config) -> String {
         .map(ToString::to_string)
         .collect();
     format!(
-        "listen {} allow [{}] interface_addr {} name {:?} title {:?} fps {} max_clients {} bitrate_kbps {} keyframe_s {} preroll_s {} ffmpeg {} encoder {} source {} font {} palette {}",
+        "listen {} allow [{}] interface_addr {} name {:?} title {:?} fps {} max_clients {} max_clients_per_ip {} stream_idle_timeout_s {} stream_text {} bitrate_kbps {} keyframe_s {} preroll_s {} ffmpeg {} encoder {} source {} font {} palette {}",
         config.listen,
         nets.join(", "),
         config.interface_addr,
@@ -125,6 +128,9 @@ fn summary(config: &Config) -> String {
         config.title,
         config.fps,
         config.max_clients,
+        config.max_clients_per_ip,
+        config.stream_idle_timeout_s,
+        config.stream_text,
         config.bitrate_kbps,
         config.keyframe_s,
         config.preroll_s,
@@ -237,7 +243,27 @@ pub fn execute(command: &Command) -> i32 {
     }
 }
 
+/// Refuse while tty11 is showing prompt text, unless `stream_text` is set.
+/// A missing or unreadable watch.toml warns and continues.
+fn enforce_stream_text(config: &Config) -> Result<(), i32> {
+    let state = inspect_watch_show_text(Path::new(WATCH_CONFIG_PATH));
+    match gate_stream_text(&state, config.stream_text) {
+        StreamTextGate::Allow => Ok(()),
+        StreamTextGate::Warn(message) => {
+            log::emit(&mut log::Stderr, Priority::Warning, &message);
+            Ok(())
+        }
+        StreamTextGate::Deny(message) => {
+            err(&message);
+            Err(EXIT_CONFIG)
+        }
+    }
+}
+
 fn check(config: &Config) -> i32 {
+    if let Err(status) = enforce_stream_text(config) {
+        return status;
+    }
     let fonts = match load_fonts(config) {
         Ok(fonts) => fonts,
         Err((path, error)) => {
@@ -311,6 +337,9 @@ fn bye(config: &Config) -> i32 {
 }
 
 fn run(config: &Config) -> i32 {
+    if let Err(status) = enforce_stream_text(config) {
+        return status;
+    }
     let fonts = match load_fonts(config) {
         Ok(fonts) => fonts,
         Err((path, error)) => {
@@ -410,10 +439,15 @@ fn run(config: &Config) -> i32 {
             origin,
         }),
     });
+    let limits = Limits {
+        stream_write_timeout: Duration::from_secs(u64::from(config.stream_idle_timeout_s)),
+        ..Limits::default()
+    };
     let server = ServerConfig {
         allow: config.allow.clone(),
         max_clients: usize::try_from(config.max_clients).unwrap_or(1),
-        limits: Limits::default(),
+        max_clients_per_ip: usize::try_from(config.max_clients_per_ip).unwrap_or(1),
+        limits,
         poll_interval: Duration::from_secs(1),
     };
     let _ = sd_notify::notify(&[NotifyState::Ready]);

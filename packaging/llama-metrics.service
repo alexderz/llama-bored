@@ -6,11 +6,11 @@
 # SocketBindAllow= equal to the port of `listen`. The config is checked in
 # process; these lines are the kernel's copy of the same rule. Change both
 # together (a drop-in with `IPAddressAllow=` first resets the list).
-# The shipped 192.168.0.0/16 is an example LAN; set your own network (or the
-# Prometheus host's /32) in both places, e.g. with a drop-in:
+# The shipped list is loopback only. Add the Prometheus host's /32 in both
+# places, e.g. with a drop-in:
 #   [Service]
 #   IPAddressAllow=
-#   IPAddressAllow=192.168.1.0/24 127.0.0.1/32
+#   IPAddressAllow=192.168.1.20/32 127.0.0.1/32
 [Unit]
 Description=Llama Metrics - Prometheus exporter for the llama-watch snapshot (read-only, LAN)
 StartLimitIntervalSec=600
@@ -58,7 +58,7 @@ ProtectProc=invisible
 ProcSubset=pid
 DevicePolicy=closed
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-IPAddressAllow=192.168.0.0/16 127.0.0.1/32
+IPAddressAllow=127.0.0.1/32
 IPAddressDeny=any
 SocketBindAllow=tcp:19477
 SocketBindDeny=any

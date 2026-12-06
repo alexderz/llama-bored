@@ -530,7 +530,7 @@ kind = "number"
     let config = Config::from_toml(toml).expect("toml");
     let rules = Rules::compile(&config.setup).expect("rules");
     for cmd in [
-        "x --a /home/alex/.ssh/id_ed25519-very-long-name --n 1e9",
+        "x --a /home/user/.ssh/id_ed25519-example-long-name --n 1e9",
         "x --a $(rm -rf /) --n 12345678901234567",
         "SECRET=hunter2;curl x --a 'a b' --j '{\"k\": \"/etc/shadow-and-more-text\"}'",
         "x --j '{\"k\": {\"deep\": 1}}' --a",

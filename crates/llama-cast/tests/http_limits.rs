@@ -9,7 +9,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{FakeLive, body, exchange, fast_limits, fixture, spawn, status_line, wait_until};
+use common::{
+    FakeLive, body, exchange, fast_limits, fixture, spawn, spawn_limited, status_line, wait_until,
+};
 use llama_cast::dlna::PROTOCOL_INFO;
 use llama_cast::http::{Limits, Method, Refusal, Route, parse_head, subscription_id};
 
@@ -240,7 +242,8 @@ fn stream_head_and_body() {
 
 #[test]
 fn streams_are_capped_at_max_clients() {
-    let h = spawn(LOCAL, 2, fast_limits(), FakeLive::new());
+    // Both clients are 127.0.0.1, so the per-address cap is the global cap.
+    let h = spawn_limited(LOCAL, 2, 2, fast_limits(), FakeLive::new());
     let open = || {
         let mut s = TcpStream::connect(h.addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -273,6 +276,91 @@ fn streams_are_capped_at_max_clients() {
     let (_c, rc) = open();
     assert!(rc.starts_with("HTTP/1.1 200 OK"), "{rc}");
     drop(b);
+}
+
+#[test]
+fn one_address_cannot_take_every_stream_slot() {
+    let h = spawn_limited(LOCAL, 2, 1, fast_limits(), FakeLive::new());
+    let mut first = TcpStream::connect(h.addr).unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    first
+        .write_all(b"GET /live.ts HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut buf = [0_u8; 64];
+    let n = first.read(&mut buf).unwrap();
+    let status = String::from_utf8_lossy(&buf[..n]);
+    assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+    wait_until("first stream", Duration::from_secs(5), || {
+        h.stats.streams() == 1 && h.opened.load(Ordering::SeqCst) == 1
+    });
+    let second = exchange(h.addr, b"GET /live.ts HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert_eq!(status_line(&second), "HTTP/1.1 503 Service Unavailable");
+    assert_eq!(
+        h.opened.load(Ordering::SeqCst),
+        1,
+        "a second encoder started"
+    );
+    drop(first);
+    wait_until("slot freed", Duration::from_secs(5), || {
+        h.stats.streams() == 0 && h.closed.load(Ordering::SeqCst) >= 1
+    });
+    let mut third = TcpStream::connect(h.addr).unwrap();
+    third
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    third
+        .write_all(b"GET /live.ts HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let n = third.read(&mut buf).unwrap();
+    let status = String::from_utf8_lossy(&buf[..n]);
+    assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+}
+
+#[test]
+fn two_addresses_share_the_global_cap() {
+    use std::net::{IpAddr, Ipv4Addr};
+    let stats = llama_cast::http::Stats::default();
+    let one: IpAddr = "127.0.0.1".parse().unwrap();
+    let two: IpAddr = "127.0.0.2".parse().unwrap();
+    let mapped = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped());
+    let first = stats.claim_stream(one, 2, 1).expect("first address");
+    assert!(
+        stats.claim_stream(mapped, 2, 1).is_none(),
+        "an IPv4-mapped address shares the IPv4 slot"
+    );
+    let second = stats.claim_stream(two, 2, 1).expect("second address");
+    assert_eq!(stats.streams(), 2);
+    assert!(stats.claim_stream(two, 2, 1).is_none(), "per-address cap");
+    assert!(
+        stats
+            .claim_stream("127.0.0.3".parse().unwrap(), 2, 1)
+            .is_none(),
+        "global cap"
+    );
+    drop(first);
+    assert_eq!(stats.streams(), 1);
+    assert!(stats.claim_stream(one, 2, 1).is_some());
+    drop(second);
+}
+
+#[test]
+fn a_stalled_client_frees_its_slot() {
+    let mut limits = fast_limits();
+    limits.stream_write_timeout = Duration::from_millis(200);
+    let mut live = FakeLive::new();
+    live.fast = true;
+    let h = spawn_limited(LOCAL, 2, 2, limits, live);
+    let mut stream = TcpStream::connect(h.addr).unwrap();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&stream, 1024).expect("small recv buffer");
+    stream
+        .write_all(b"GET /live.ts HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    wait_until("idle timeout", Duration::from_secs(3), || {
+        h.closed.load(Ordering::SeqCst) >= 1 && h.stats.streams() == 0
+    });
+    let _ = stream;
 }
 
 #[test]

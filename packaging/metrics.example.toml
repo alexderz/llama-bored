@@ -5,8 +5,9 @@
 # llama-watch snapshot plus model display names and tuning tokens. It
 # contains no prompt or output text; the snapshot carries none.
 #
-# The exporter reads one file, /run/llama-watch/snapshot.json (a compile-time
-# constant, not a key here). It opens no device and dials nothing.
+# `run` reads one file, /run/llama-watch/snapshot.json (a compile-time
+# constant, not a key here). `check` also reads the systemd unit and its
+# drop-ins to compare IPAddressAllow=. It opens no device and dials nothing.
 #
 # Scrape config for Prometheus on another LAN host:
 #   - job_name: llamabored
@@ -19,13 +20,13 @@ listen = "0.0.0.0:19477"
 
 # CIDR allowlist, checked for every connection before a byte is read. Host
 # bits must be zero and /0 is refused. 1..=32 entries.
-# The shipped value is an example: every 192.168.x.x host plus loopback.
-# Narrow it to your LAN, or to the Prometheus host alone, for example
-# ["192.168.1.0/24", "127.0.0.1/32"] or ["192.168.1.20/32"]. A 10.0.0.0/8
-# or 172.16.0.0/12 network works the same way.
+# The shipped value is loopback only. Add the Prometheus host's /32, for
+# example ["192.168.1.20/32", "127.0.0.1/32"]. A LAN prefix works the same
+# way once you mean to admit it.
 # Keep this equal to IPAddressAllow= in llama-metrics.service (and the port
 # above equal to SocketBindAllow=): the unit is the kernel's copy of the rule.
-allow = ["192.168.0.0/16", "127.0.0.1/32"]
+# `llama-metrics check` warns when the unit (and its drop-ins) disagree.
+allow = ["127.0.0.1/32"]
 
 # Connections served at once, 1..=64. More are answered 503 and closed.
 max_conns = 16

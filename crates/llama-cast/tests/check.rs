@@ -80,6 +80,9 @@ fn check_text_for_tty_mode() {
     let body = text(&output.lines);
     assert!(body.contains("source tty"), "{body}");
     assert!(body.contains("font 12x24"), "{body}");
+    assert!(body.contains("max_clients_per_ip 1"), "{body}");
+    assert!(body.contains("stream_idle_timeout_s 15"), "{body}");
+    assert!(body.contains("stream_text false"), "{body}");
     assert!(
         output
             .lines
@@ -198,4 +201,21 @@ fn run_takes_auto_from_the_config() {
     assert!(!font_is_auto(&config(
         "source = \"grid\"\nfont = \"9x18\"\n"
     )));
+}
+
+#[test]
+fn check_and_banner_name_stream_text_when_opted_in() {
+    let cfg = config("stream_text = true\n");
+    let output = check_output(
+        &cfg,
+        "host",
+        &[(Font::Hack12x24, psf())],
+        Some(Codec::Libx264),
+    );
+    let body = text(&output.lines);
+    assert!(body.contains("stream_text true"), "{body}");
+    assert!(body.contains("config ok:"), "{body}");
+    assert_eq!(output.status, 0);
+    let banner = cast_banner(&cfg, "screen");
+    assert!(banner.contains("stream_text true"), "{banner}");
 }

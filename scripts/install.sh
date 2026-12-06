@@ -3,12 +3,30 @@
 # and llama-cast. Run with sudo. It is idempotent.
 #
 # Root never runs git, cargo, rustc, or brew. scripts/stage.sh does that
-# review as the repo owner ($SUDO_USER). Root's PATH is only
-# /usr/sbin:/usr/bin:/sbin:/bin.
+# review as the repo owner ($SUDO_USER), from a root-owned frozen copy of
+# the script. Root's PATH is only /usr/sbin:/usr/bin:/sbin:/bin.
+# The source tree, every path under scripts/, packaging/, target/release/,
+# and .git/, plus the target/ directory itself, target/check-provenance.txt,
+# and every ancestor up to / must be owned by uid 0, must not be symlinks,
+# and must not be group- or world-writable. .git must be a real directory.
+# A POSIX ACL that grants write to anyone but root is refused. On a
+# root-owned sticky TMPDIR leaf, getfacl's mirrored group:: and other::
+# lines are the mode bits and are allowed; a named user or named group
+# write ACE is still refused. TMPDIR, or /tmp when TMPDIR is unset, must
+# be root-owned; the directory itself may be group- or world-writable only
+# with the sticky bit set. Copy the built tree into a root:root 0755
+# directory such as /usr/local/src/llama-bored, run chmod -R go-w, then
+# sudo /usr/local/src/llama-bored/scripts/install.sh.
 # Bytes are copied into a 0700 staging directory, and only those copies are
-# installed. The provenance gate (SAFETY.md RR6) is an automatic anchor: a clean tree,
-# a HEAD contained in the release branch (main), and hashes that match the staged
-# copies. There is no typed-SHA prompt.
+# installed. The provenance gate (SAFETY.md RR6) anchors on the read-only
+# origin/main tip (ls-remote, matched to refs/remotes/origin/main), not on
+# the mutable local refs/heads/main alone, plus hashes of the staged copies.
+# When /etc/llama-bored/allowed_signers exists, that tip's SSH commit
+# signature is verified. A symlink is refused, including a dangling one,
+# and the file and its parent must be root-owned and not group- or
+# world-writable. This does not protect against a fully compromised
+# root, or a compromised origin remote that holds a trusted signing key.
+# There is no typed-SHA prompt.
 # After the files are in place, llama-watch is enabled for boot.
 # kraken-lcd is never started, restarted, or enabled. The next step is
 # printed for the operator. The NZXT Kraken Z is optional (GitHub #6): with
@@ -1521,6 +1539,9 @@ install_on_exit() {
   if [[ -n "${INSTALL_STAGING_DIR:-}" && -d "${INSTALL_STAGING_DIR}" ]]; then
     rm -rf -- "$INSTALL_STAGING_DIR"
   fi
+  if [[ -n "${INSTALL_REVIEW_DIR:-}" && -d "${INSTALL_REVIEW_DIR}" ]]; then
+    rm -rf -- "$INSTALL_REVIEW_DIR"
+  fi
   if [[ -n "${INSTALL_SAVED_EXIT:-}" ]]; then
     eval "$INSTALL_SAVED_EXIT"
   fi
@@ -2188,6 +2209,7 @@ owner_exec() {
       "HOME=${INSTALL_OWNER_HOME:?}" \
       "USER=${SUDO_USER}" \
       "LOGNAME=${SUDO_USER}" \
+      STAGE_CHECK_SIGNERS_OWNER=1 \
       "$@"
   else
     "$@"
@@ -2215,20 +2237,54 @@ apply_review_tamper() {
 
 # Review, then install from the frozen copies. No prompt. INSTALL_DID_STAGE
 # is 1 only after freeze_staging has created the staging directory.
-# --require-landed resolves refs/heads/main^{commit} (RELEASE_BRANCH in stage.sh).
+# --require-landed checks the origin/main tip (RELEASE_REMOTE/RELEASE_BRANCH
+# in stage.sh). The review runs a frozen copy of stage.sh from its own
+# root-owned 0755 directory, so the invoking user can execute it and cannot
+# rewrite it. That directory is not the 0700 byte-staging directory.
 anchored_install() {
   local repo=$1 dest_root=$2 sys_root=$3
-  local installed staging head status
+  local installed staging head status review_dir stage_copy
   INSTALL_DEST_ROOT="${dest_root%/}"
   INSTALL_DID_STAGE=0
   INSTALL_STAGING_DIR=""
+  INSTALL_REVIEW_DIR=""
   refuse_rollback_pending || return 1
+  review_dir="$(mktemp -d)" || return 1
+  INSTALL_REVIEW_DIR="$review_dir"
+  if ! chmod 0755 -- "$review_dir"; then
+    rm -rf -- "$review_dir"
+    INSTALL_REVIEW_DIR=""
+    return 1
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if ! chown root:root -- "$review_dir"; then
+      rm -rf -- "$review_dir"
+      INSTALL_REVIEW_DIR=""
+      return 1
+    fi
+    if ! install -o root -g root -m 0755 -- "$ROOT/scripts/stage.sh" "$review_dir/stage.sh"; then
+      rm -rf -- "$review_dir"
+      INSTALL_REVIEW_DIR=""
+      return 1
+    fi
+  elif ! install -m 0755 -- "$ROOT/scripts/stage.sh" "$review_dir/stage.sh"; then
+    rm -rf -- "$review_dir"
+    INSTALL_REVIEW_DIR=""
+    return 1
+  fi
+  stage_copy="$review_dir/stage.sh"
   # Before any staging write. The full review repeats this after the copy.
-  if ! owner_exec /usr/bin/bash "$ROOT/scripts/stage.sh" --require-landed "$repo"; then
+  if ! owner_exec /usr/bin/bash "$stage_copy" --require-landed "$repo"; then
+    rm -rf -- "$review_dir"
+    INSTALL_REVIEW_DIR=""
     return 1
   fi
   installed="$(dest_path "$dest_root" /usr/local/libexec/llama-bored/INSTALLED_SHA)"
-  staging="$(freeze_staging "$repo" "$dest_root")" || return 1
+  if ! staging="$(freeze_staging "$repo" "$dest_root")"; then
+    rm -rf -- "$review_dir"
+    INSTALL_REVIEW_DIR=""
+    return 1
+  fi
   INSTALL_DID_STAGE=1
   INSTALL_STAGING_DIR="$staging"
   status=0
@@ -2236,7 +2292,7 @@ anchored_install() {
     status=1
   elif ! verify_staged_binary "$staging"; then
     status=1
-  elif ! owner_exec /usr/bin/bash "$ROOT/scripts/stage.sh" "$repo" "$installed"; then
+  elif ! owner_exec /usr/bin/bash "$stage_copy" "$repo" "$installed"; then
     echo "install.sh: unprivileged review failed" >&2
     status=1
   elif ! apply_review_tamper "$repo"; then
@@ -2254,7 +2310,256 @@ anchored_install() {
   fi
   rm -rf -- "$staging"
   INSTALL_STAGING_DIR=""
+  rm -rf -- "$review_dir"
+  INSTALL_REVIEW_DIR=""
   return "$status"
+}
+
+# INSTALL_FAKE_TREE_STAT, self-test only: one line per path,
+# path<TAB>type<TAB>uid<TAB>octalmode. type is file, dir, or symlink.
+# A set hook treats an unlisted path as a root-owned 0755 directory.
+# install_real unsets the hook before any real check.
+tree_stat_line() {
+  local path=$1 hook line p typ uid mode
+  if [[ -v INSTALL_FAKE_TREE_STAT ]]; then
+    hook="${INSTALL_FAKE_TREE_STAT}"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -z "$line" ]] && continue
+      IFS=$'\t' read -r p typ uid mode <<<"$line"
+      if [[ "$p" == "$path" ]]; then
+        printf '%s\t%s\t%s\n' "$typ" "$uid" "$mode"
+        return 0
+      fi
+    done <<<"$hook"
+    printf 'dir\t0\t0755\n'
+    return 0
+  fi
+  if [[ -L "$path" ]]; then
+    printf 'symlink\t0\t0777\n'
+    return 0
+  fi
+  if [[ ! -e "$path" ]]; then
+    echo "install.sh: $path does not exist" >&2
+    return 1
+  fi
+  uid="$(stat -c '%u' -- "$path")" || return 1
+  mode="$(stat -c '%a' -- "$path")" || return 1
+  if [[ -d "$path" ]]; then
+    typ=dir
+  elif [[ -f "$path" ]]; then
+    typ=file
+  else
+    typ=other
+  fi
+  printf '%s\t%s\t%s\n' "$typ" "$uid" "$mode"
+}
+
+refuse_uncontrolled_tree() {
+  local path=$1 why=$2
+  echo "install.sh: refusing $path ($why). Stage a root-owned copy the installing user cannot write: copy the built tree into a root:root 0755 directory such as /usr/local/src/llama-bored, run chmod -R go-w, then sudo /usr/local/src/llama-bored/scripts/install.sh" >&2
+  return 1
+}
+
+# INSTALL_FAKE_TREE_GETFACL, self-test only: getfacl --omit-header --numeric
+# text applied to every path, including when INSTALL_FAKE_TREE_STAT is set.
+# install_real unsets both. When only the stat hook is set, ACL text is
+# empty, because those paths are not on disk.
+# Returns 0 when a line grants write to someone other than the owning root
+# user (named user, named group, or other, including default: entries).
+# allow_mode_mirror is 1 only for a verified root-owned sticky leaf. There,
+# group:: and other:: are the mode bits getfacl mirrors, not a named ACE.
+# A named user:UID: or group:GID: write ACE is still a grant.
+acl_line_grants_nonroot_write() {
+  local line=$1 allow_mode_mirror=${2:-0} body perm
+  line="${line%$'\r'}"
+  [[ -z "$line" || "$line" == \#* ]] && return 1
+  body="$line"
+  if [[ "$body" == default:* ]]; then
+    body="${body#default:}"
+  fi
+  # getfacl appends a tab and an effective-rights note. The grant is the
+  # permission field before that note.
+  body="${body%%$'\t'*}"
+  body="${body%% #*}"
+  case "$body" in
+    user::*)
+      return 1
+      ;;
+    group::*|other::*)
+      if [[ "$allow_mode_mirror" == "1" ]]; then
+        return 1
+      fi
+      perm="${body##*:}"
+      [[ "$perm" == *w* ]]
+      ;;
+    user:*:*|group:*:*)
+      perm="${body##*:}"
+      [[ "$perm" == *w* ]]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+tree_acl_text() {
+  local path=$1
+  if [[ -v INSTALL_FAKE_TREE_GETFACL ]]; then
+    printf '%s\n' "$INSTALL_FAKE_TREE_GETFACL"
+    return 0
+  fi
+  if [[ -v INSTALL_FAKE_TREE_STAT ]]; then
+    return 0
+  fi
+  if ! command -v getfacl >/dev/null 2>&1; then
+    return 0
+  fi
+  getfacl --omit-header --numeric -- "$path"
+}
+
+# sticky_ok is 1 only for the TMPDIR leaf. need_dir is 1 for TMPDIR and
+# for the repo's .git directory (a gitfile is not a directory).
+check_controlled_path() {
+  local path=$1 sticky_ok=$2 need_dir=$3
+  local info typ uid mode dec acl line allow_mode_mirror=0
+  if ! info="$(tree_stat_line "$path")"; then
+    refuse_uncontrolled_tree "$path" "cannot stat it" || return 1
+    return 1
+  fi
+  IFS=$'\t' read -r typ uid mode <<<"$info"
+  if [[ "$typ" == "symlink" ]]; then
+    refuse_uncontrolled_tree "$path" "it is a symlink" || return 1
+    return 1
+  fi
+  if [[ "$need_dir" == "1" && "$typ" != "dir" ]]; then
+    refuse_uncontrolled_tree "$path" "it is not a directory" || return 1
+    return 1
+  fi
+  if [[ "$typ" != "file" && "$typ" != "dir" ]]; then
+    refuse_uncontrolled_tree "$path" "it is not a regular file or directory" || return 1
+    return 1
+  fi
+  if [[ "$uid" != "0" ]]; then
+    refuse_uncontrolled_tree "$path" "owner uid is $uid, not 0" || return 1
+    return 1
+  fi
+  if [[ ! "$mode" =~ ^[0-7]+$ ]]; then
+    refuse_uncontrolled_tree "$path" "mode $mode is not octal" || return 1
+    return 1
+  fi
+  dec=$((8#$mode))
+  # group:: and other:: on a sticky root-owned leaf mirror the mode bits.
+  if [[ "$sticky_ok" == "1" ]] && (( (dec & 8#1000) != 0 )); then
+    allow_mode_mirror=1
+  fi
+  if (( (dec & 18) != 0 )) && [[ "$allow_mode_mirror" != "1" ]]; then
+    refuse_uncontrolled_tree "$path" "mode $mode is group or world writable" || return 1
+    return 1
+  fi
+  if ! acl="$(tree_acl_text "$path")"; then
+    refuse_uncontrolled_tree "$path" "cannot read its POSIX ACL" || return 1
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if acl_line_grants_nonroot_write "$line" "$allow_mode_mirror"; then
+      refuse_uncontrolled_tree "$path" "POSIX ACL grants write to someone other than root ($line)" || return 1
+      return 1
+    fi
+  done <<<"$acl"
+}
+
+# TMPDIR and its ancestors are root-owned and not symlinks. Ancestors must
+# not be group- or world-writable. The leaf may be, when the sticky bit is
+# set (the way /tmp and /var/tmp are). An unset TMPDIR checks /tmp.
+verify_install_tmpdir() {
+  local dir="${TMPDIR:-/tmp}" path leaf=1
+  if [[ "$dir" != /* ]]; then
+    refuse_uncontrolled_tree "$dir" "TMPDIR is not an absolute path" || return 1
+    return 1
+  fi
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  path="$dir"
+  while true; do
+    if [[ "$leaf" == "1" ]]; then
+      check_controlled_path "$path" 1 1 || return 1
+    else
+      check_controlled_path "$path" 0 1 || return 1
+    fi
+    leaf=0
+    [[ "$path" == "/" ]] && break
+    path="$(dirname -- "$path")"
+  done
+}
+
+# The repo, everything the installer and the review trust, and every
+# ancestor through / are root-owned, not symlinks, and not group- or
+# world-writable. That includes the target/ directory (so target/release
+# cannot be renamed aside), check-provenance.txt, and every path under
+# scripts/, packaging/, target/release/, and .git/. Other files under
+# target/ (such as target/debug) are not walked. .git must be a real
+# directory. A user-owned file inside a root-owned directory is still a
+# file the user can replace.
+verify_root_controlled_tree() {
+  local repo=$1 path rest line
+  local -a paths=()
+  local -A seen=()
+  add_controlled_path() {
+    local p=$1
+    [[ -n "$p" ]] || return 0
+    [[ -n "${seen[$p]+x}" ]] && return 0
+    seen[$p]=1
+    paths+=("$p")
+  }
+  append_real_tree() {
+    local root=$1 found
+    [[ -v INSTALL_FAKE_TREE_STAT ]] && return 0
+    if [[ -L "$root" || ! -d "$root" ]]; then
+      return 0
+    fi
+    while IFS= read -r -d '' found; do
+      add_controlled_path "$found"
+    done < <(find -P "$root" -mindepth 1 -print0)
+  }
+  append_hook_paths() {
+    local hook_line hook_path
+    [[ -v INSTALL_FAKE_TREE_STAT ]] || return 0
+    while IFS= read -r hook_line || [[ -n "$hook_line" ]]; do
+      [[ -z "$hook_line" ]] && continue
+      hook_path="${hook_line%%$'\t'*}"
+      case "$hook_path" in
+        "$repo"|"$repo"/*) add_controlled_path "$hook_path" ;;
+      esac
+    done <<<"${INSTALL_FAKE_TREE_STAT}"
+  }
+  add_controlled_path "$repo/scripts/install.sh"
+  add_controlled_path "$repo/scripts/stage.sh"
+  add_controlled_path "$repo/scripts"
+  add_controlled_path "$repo/packaging"
+  add_controlled_path "$repo/target"
+  add_controlled_path "$repo/target/release"
+  add_controlled_path "$repo/target/check-provenance.txt"
+  add_controlled_path "$repo/.git"
+  add_controlled_path "$repo"
+  rest="$repo"
+  while [[ "$rest" != "/" ]]; do
+    rest="$(dirname -- "$rest")"
+    add_controlled_path "$rest"
+  done
+  append_real_tree "$repo/scripts"
+  append_real_tree "$repo/packaging"
+  append_real_tree "$repo/target/release"
+  append_real_tree "$repo/.git"
+  append_hook_paths
+  for path in "${paths[@]}"; do
+    if [[ "$path" == "$repo/.git" ]]; then
+      check_controlled_path "$path" 0 1 || return 1
+    else
+      check_controlled_path "$path" 0 0 || return 1
+    fi
+  done
+  verify_install_tmpdir || return 1
 }
 
 install_real() {
@@ -2265,6 +2570,7 @@ install_real() {
   hash -r
   unset INSTALL_DRY INSTALL_ALLOW_UNPRIV_COPY INSTALL_FAKE_STAT INSTALL_FAKE_GETFACL INSTALL_FAKE_PIN INSTALL_LOG INSTALL_FAIL_AT INSTALL_FAIL_MARKER
   unset INSTALL_FAKE_AURA_PIN INSTALL_FAKE_AURA_STAT INSTALL_FAKE_KBD_PIN INSTALL_FAKE_KBD_STAT
+  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL STAGE_ALLOWED_SIGNERS STAGE_FAKE_SIGNERS_STAT
   unset INSTALL_OWNER_MODE INSTALL_OWNER_PATH INSTALL_OWNER_HOME INSTALL_TAMPER_LIVE
   if [[ "$(id -u)" -ne 0 ]]; then
     echo "install.sh: must be run as root (with sudo)" >&2
@@ -2289,6 +2595,11 @@ install_real() {
   INSTALL_OWNER_MODE=runuser
   INSTALL_OWNER_PATH="$user_path"
   INSTALL_OWNER_HOME="$user_home"
+  # stage.sh checks the signers file's owner when this is 1. runuser's
+  # environment whitelist passes the same assignment.
+  STAGE_CHECK_SIGNERS_OWNER=1
+  export STAGE_CHECK_SIGNERS_OWNER
+  verify_root_controlled_tree "$ROOT" || exit 1
   anchored_install "$ROOT" "" /sys || exit 1
 }
 
@@ -2597,6 +2908,282 @@ assert_config_restore_order() {
   fi
 }
 
+# Decode one $'...' ANSI-C quote. _i and _word are namerefs of the caller.
+ansi_append() {
+  local line=$1
+  local -n _i=$2
+  local -n _word=$3
+  local len=${#line} c n hex oct max kind
+  while (( _i < len )); do
+    c="${line:_i:1}"
+    if [[ "$c" == "'" ]]; then
+      _i=$((_i + 1))
+      return 0
+    fi
+    if [[ "$c" == '\' ]]; then
+      if (( _i + 1 >= len )); then
+        return 1
+      fi
+      n="${line:_i+1:1}"
+      _i=$((_i + 2))
+      case "$n" in
+        n) _word+=$'\n' ;;
+        t) _word+=$'\t' ;;
+        r) _word+=$'\r' ;;
+        a) _word+=$'\a' ;;
+        b) _word+=$'\b' ;;
+        f) _word+=$'\f' ;;
+        v) _word+=$'\v' ;;
+        e|E) _word+=$'\e' ;;
+        \\) _word+='\' ;;
+        "'") _word+="'" ;;
+        '"') _word+='"' ;;
+        '?') _word+='?' ;;
+        x)
+          hex=""
+          while (( _i < len )) && [[ "${line:_i:1}" == [[:xdigit:]] ]] && (( ${#hex} < 2 )); do
+            hex+="${line:_i:1}"
+            _i=$((_i + 1))
+          done
+          [[ -n "$hex" ]] || return 1
+          printf -v n '%b' "\\x${hex}"
+          _word+="$n"
+          ;;
+        u|U)
+          hex=""
+          max=4
+          [[ "$n" == "U" ]] && max=8
+          kind=$n
+          while (( _i < len )) && [[ "${line:_i:1}" == [[:xdigit:]] ]] && (( ${#hex} < max )); do
+            hex+="${line:_i:1}"
+            _i=$((_i + 1))
+          done
+          [[ -n "$hex" ]] || return 1
+          printf -v n '%b' "\\${kind}${hex}"
+          _word+="$n"
+          ;;
+        [0-7])
+          oct="$n"
+          while (( _i < len )) && [[ "${line:_i:1}" == [0-7] ]] && (( ${#oct} < 3 )); do
+            oct+="${line:_i:1}"
+            _i=$((_i + 1))
+          done
+          printf -v n '%b' "\\${oct}"
+          _word+="$n"
+          ;;
+        *)
+          return 1
+          ;;
+      esac
+      continue
+    fi
+    _word+="$c"
+    _i=$((_i + 1))
+  done
+  return 1
+}
+
+# Split a printf-%q command into ROLLBACK_ARGV. No eval. Rejects unquoted
+# metacharacters, command substitution, and unescaped $ or backticks inside
+# double quotes. Adjacent quotes are one word, as bash prints them.
+parse_rollback_words() {
+  local line=$1
+  local i=0 len=${#line} word="" building=0 c n closed
+  ROLLBACK_ARGV=()
+  while (( i <= len )); do
+    if (( i == len )); then
+      if (( building )); then
+        ROLLBACK_ARGV+=("$word")
+      fi
+      return 0
+    fi
+    c="${line:i:1}"
+    if (( ! building )); then
+      if [[ "$c" == [[:space:]] ]]; then
+        i=$((i + 1))
+        continue
+      fi
+      case "$c" in
+        [\;\|\&\<\>\`\(\)\#]) return 1 ;;
+        '$')
+          [[ "${line:i:2}" == "$'" ]] || return 1
+          ;;
+      esac
+      building=1
+      word=""
+      continue
+    fi
+    if [[ "$c" == [[:space:]] ]]; then
+      ROLLBACK_ARGV+=("$word")
+      word=""
+      building=0
+      i=$((i + 1))
+      continue
+    fi
+    case "$c" in
+      "'")
+        i=$((i + 1))
+        closed=0
+        while (( i < len )); do
+          c="${line:i:1}"
+          if [[ "$c" == "'" ]]; then
+            closed=1
+            i=$((i + 1))
+            break
+          fi
+          word+="$c"
+          i=$((i + 1))
+        done
+        (( closed )) || return 1
+        ;;
+      '"')
+        i=$((i + 1))
+        closed=0
+        while (( i < len )); do
+          c="${line:i:1}"
+          if [[ "$c" == '\' ]]; then
+            if (( i + 1 >= len )); then
+              return 1
+            fi
+            n="${line:i+1:1}"
+            case "$n" in
+              '$'|'`'|'"'|'\\') word+="$n" ;;
+              *) return 1 ;;
+            esac
+            i=$((i + 2))
+            continue
+          fi
+          if [[ "$c" == '"' ]]; then
+            closed=1
+            i=$((i + 1))
+            break
+          fi
+          if [[ "$c" == '$' || "$c" == '`' ]]; then
+            return 1
+          fi
+          word+="$c"
+          i=$((i + 1))
+        done
+        (( closed )) || return 1
+        ;;
+      '$')
+        [[ "${line:i:2}" == "$'" ]] || return 1
+        i=$((i + 2))
+        ansi_append "$line" i word || return 1
+        ;;
+      '\')
+        if (( i + 1 >= len )); then
+          return 1
+        fi
+        word+="${line:i+1:1}"
+        i=$((i + 2))
+        ;;
+      [\;\|\&\<\>\`\(\)\$])
+        return 1
+        ;;
+      *)
+        word+="$c"
+        i=$((i + 1))
+        ;;
+    esac
+  done
+}
+
+# Every path argument must live under dest and must not contain a ".."
+# component (a prefix match alone would still allow dest/../elsewhere).
+rollback_path_in_dest() {
+  local dest=$1 path=$2
+  local prefix="${dest%/}/" rest part
+  [[ "$path" == "$prefix"* ]] || return 1
+  [[ "$path" != *$'\n'* ]] || return 1
+  rest="$path"
+  while [[ "$rest" == */* ]]; do
+    part="${rest%%/*}"
+    [[ "$part" == ".." ]] && return 1
+    rest="${rest#*/}"
+  done
+  [[ "$rest" == ".." ]] && return 1
+  return 0
+}
+
+# Run one rewritten rollback line. Allowed forms, executed directly:
+#   cp -p -- SRC DST
+#   mv -f -- SRC DST
+#   rmdir -- DIR
+#   rm -f -- FILE
+run_rewritten_rollback_cmd() {
+  local line=$1 dest=$2
+  local n cmd
+  if ! parse_rollback_words "$line"; then
+    echo "install.sh: refusing rollback command: $line" >&2
+    return 1
+  fi
+  n=${#ROLLBACK_ARGV[@]}
+  if (( n == 0 )); then
+    echo "install.sh: refusing rollback command: $line" >&2
+    return 1
+  fi
+  cmd="${ROLLBACK_ARGV[0]}"
+  case "$cmd" in
+    cp)
+      if (( n != 5 )) || [[ "${ROLLBACK_ARGV[1]}" != "-p" || "${ROLLBACK_ARGV[2]}" != "--" ]]; then
+        echo "install.sh: refusing rollback command: $line" >&2
+        return 1
+      fi
+      rollback_path_in_dest "$dest" "${ROLLBACK_ARGV[3]}" || {
+        echo "install.sh: refusing rollback path: ${ROLLBACK_ARGV[3]}" >&2
+        return 1
+      }
+      rollback_path_in_dest "$dest" "${ROLLBACK_ARGV[4]}" || {
+        echo "install.sh: refusing rollback path: ${ROLLBACK_ARGV[4]}" >&2
+        return 1
+      }
+      cp -p -- "${ROLLBACK_ARGV[3]}" "${ROLLBACK_ARGV[4]}"
+      ;;
+    mv)
+      if (( n != 5 )) || [[ "${ROLLBACK_ARGV[1]}" != "-f" || "${ROLLBACK_ARGV[2]}" != "--" ]]; then
+        echo "install.sh: refusing rollback command: $line" >&2
+        return 1
+      fi
+      rollback_path_in_dest "$dest" "${ROLLBACK_ARGV[3]}" || {
+        echo "install.sh: refusing rollback path: ${ROLLBACK_ARGV[3]}" >&2
+        return 1
+      }
+      rollback_path_in_dest "$dest" "${ROLLBACK_ARGV[4]}" || {
+        echo "install.sh: refusing rollback path: ${ROLLBACK_ARGV[4]}" >&2
+        return 1
+      }
+      mv -f -- "${ROLLBACK_ARGV[3]}" "${ROLLBACK_ARGV[4]}"
+      ;;
+    rm)
+      if (( n != 4 )) || [[ "${ROLLBACK_ARGV[1]}" != "-f" || "${ROLLBACK_ARGV[2]}" != "--" ]]; then
+        echo "install.sh: refusing rollback command: $line" >&2
+        return 1
+      fi
+      rollback_path_in_dest "$dest" "${ROLLBACK_ARGV[3]}" || {
+        echo "install.sh: refusing rollback path: ${ROLLBACK_ARGV[3]}" >&2
+        return 1
+      }
+      rm -f -- "${ROLLBACK_ARGV[3]}"
+      ;;
+    rmdir)
+      if (( n != 3 )) || [[ "${ROLLBACK_ARGV[1]}" != "--" ]]; then
+        echo "install.sh: refusing rollback command: $line" >&2
+        return 1
+      fi
+      rollback_path_in_dest "$dest" "${ROLLBACK_ARGV[2]}" || {
+        echo "install.sh: refusing rollback path: ${ROLLBACK_ARGV[2]}" >&2
+        return 1
+      }
+      rmdir -- "${ROLLBACK_ARGV[2]}"
+      ;;
+    *)
+      echo "install.sh: refusing rollback command: $line" >&2
+      return 1
+      ;;
+  esac
+}
+
 execute_printed_rollback() {
   local text=$1 dest=$2
   local section line cmd rewritten
@@ -2617,11 +3204,391 @@ execute_printed_rollback() {
       echo "install self-test: host command was rewritten into a file command" >&2
       exit 1
     fi
-    bash -c "$rewritten" || {
+    run_rewritten_rollback_cmd "$rewritten" "$dest" || {
       echo "install self-test: rollback command failed: $rewritten" >&2
       exit 1
     }
   done <<<"$section"
+}
+
+# The scanner builds the needle from pieces so this check is not itself an
+# invocation. Full-line comments are skipped.
+assert_no_shell_c() {
+  local line code
+  local needle_b='bash' needle_sp=' ' needle_c='-c'
+  local needle="${needle_b}${needle_sp}${needle_c}"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    code="${line#"${line%%[![:space:]]*}"}"
+    [[ "$code" == \#* ]] && continue
+    if [[ "$code" == *"$needle"* ]]; then
+      echo "install self-test: found ${needle_b}${needle_sp}${needle_c} outside a comment: $line" >&2
+      exit 1
+    fi
+  done <"$ROOT/scripts/install.sh"
+}
+
+# Injected shell syntax, a command that is not cp/mv/rm/rmdir, and a path
+# outside the destination are refused. A legitimate rm under dest still runs.
+assert_rollback_executor_refuses() {
+  local tmp=$1 dest="$1/rollback-guard" marker err status
+  mkdir -p -- "$dest/etc/llama-bored" "$dest/var/lib" "$dest/usr"
+  printf 'keep\n' >"$dest/etc/llama-bored/config.toml"
+  marker="$tmp/rollback-injected"
+  rm -f -- "$marker"
+  err="$tmp/rollback-inject.err"
+  set +e
+  (
+    execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/llama-bored/config.toml; touch '"$marker"$'\n' "$dest"
+  ) >"$err" 2>&1
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || -e "$marker" ]]; then
+    echo "install self-test: rollback executor ran injected shell syntax" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  if ! grep -F -q "refusing rollback command" "$err"; then
+    echo "install self-test: injected rollback was not refused" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  [[ -f "$dest/etc/llama-bored/config.toml" ]] || {
+    echo "install self-test: refused rollback still deleted the file" >&2
+    exit 1
+  }
+  set +e
+  (
+    execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  touch -- /etc/llama-bored/config.toml\n' "$dest"
+  ) >"$err" 2>&1
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: rollback executor accepted touch" >&2
+    exit 1
+  fi
+  set +e
+  (
+    execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /tmp/outside-rollback\n' "$dest"
+  ) >"$err" 2>&1
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: rollback executor accepted a path outside dest" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  if ! grep -F -q "refusing rollback path" "$err"; then
+    echo "install self-test: outside path was not named" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  set +e
+  (
+    execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/llama-bored/../../tmp/outside-rollback\n' "$dest"
+  ) >"$err" 2>&1
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: rollback executor accepted a .. path" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/llama-bored/config.toml\n' "$dest"
+  if [[ -e "$dest/etc/llama-bored/config.toml" ]]; then
+    echo "install self-test: allowed rm under dest did not run" >&2
+    exit 1
+  fi
+}
+
+assert_root_controlled_tree() {
+  local repo=$1 err status fake
+  fake="/usr/local/src/llama-bored-tree-test"
+  set +e
+  err="$(verify_root_controlled_tree "$repo" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: user-owned tree was accepted" >&2
+    exit 1
+  fi
+  if [[ "$err" != *"$repo"* || "$err" != *"/usr/local/src/llama-bored"* || "$err" != *"chmod -R go-w"* ]]; then
+    echo "install self-test: user-owned tree refusal did not name the path and the staging steps" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}"$'\tfile\t1000\t0644'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"$fake"* ]]; then
+    echo "install self-test: non-root-owned repo was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/scripts"$'\tdir\t0\t0775'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"group or world writable"* ]]; then
+    echo "install self-test: group-writable directory was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/scripts/stage.sh"$'\tfile\t0\t0777'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"${fake}/scripts/stage.sh"* ]]; then
+    echo "install self-test: world-writable script was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/scripts/install.sh"$'\tsymlink\t0\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"symlink"* ]]; then
+    echo "install self-test: symlinked script was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/scripts"$'\tsymlink\t0\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"symlink"* ]]; then
+    echo "install self-test: symlinked directory was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT=$'/usr/local/src\tdir\t1000\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"/usr/local/src"* ]]; then
+    echo "install self-test: non-root ancestor was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT=$'/\tdir\t0\t0777'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"group or world writable"* ]]; then
+    echo "install self-test: world-writable ancestor was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/scripts/install.sh"$'\tfifo\t0\t0644'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: non-file tree entry was accepted" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/scripts/install.sh"$'\tfile\t0\t0644'$'\n'"${fake}/scripts/stage.sh"$'\tfile\t0\t0644'$'\n'"${fake}/scripts"$'\tdir\t0\t0755'$'\n'"${fake}"$'\tdir\t0\t0755'
+  if ! verify_root_controlled_tree "$fake"; then
+    echo "install self-test: root-owned 0755/0644 tree was refused" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/target"$'\tdir\t1000\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"${fake}/target"* ]]; then
+    echo "install self-test: non-root-owned target directory was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/.git"$'\tdir\t1000\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"${fake}/.git"* ]]; then
+    echo "install self-test: non-root-owned .git was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/.git"$'\tfile\t0\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"it is not a directory"* || "$err" != *"${fake}/.git"* ]]; then
+    echo "install self-test: .git gitfile was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/.git/config"$'\tfile\t1000\t0644'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"${fake}/.git/config"* ]]; then
+    echo "install self-test: non-root-owned file inside .git was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/target/release/llama-cast"$'\tfile\t1000\t0755'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"${fake}/target/release/llama-cast"* ]]; then
+    echo "install self-test: non-root-owned release binary was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${fake}/packaging/metrics.example.toml"$'\tfile\t1000\t0644'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"${fake}/packaging/metrics.example.toml"* ]]; then
+    echo "install self-test: non-root-owned packaging file was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT=""
+  INSTALL_FAKE_TREE_GETFACL=$'user::rwx\nuser:1000:rwx\ngroup::r-x\nother::r-x\n'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"POSIX ACL"* || "$err" != *"user:1000:rwx"* ]]; then
+    echo "install self-test: POSIX write ACL was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  unset INSTALL_FAKE_TREE_GETFACL
+
+  local saved_tmpdir_set=0 saved_tmpdir sticky
+  if [[ -v TMPDIR ]]; then
+    saved_tmpdir_set=1
+    saved_tmpdir="$TMPDIR"
+  fi
+  sticky="/var/tmp/llama-bored-sticky-tree"
+  INSTALL_FAKE_TREE_STAT="${sticky}"$'\tdir\t1000\t0755'
+  TMPDIR="$sticky"
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"$sticky"* ]]; then
+    echo "install self-test: non-root-owned TMPDIR was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${sticky}"$'\tdir\t0\t0777'
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"group or world writable"* ]]; then
+    echo "install self-test: world-writable TMPDIR without the sticky bit was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${sticky}"$'\tdir\t0\t1777'
+  if ! verify_root_controlled_tree "$fake"; then
+    echo "install self-test: root-owned sticky TMPDIR was refused" >&2
+    exit 1
+  fi
+
+  # getfacl mirrors the 1777 mode as group:: and other::. That text is
+  # consulted even when the stat hook is set. A named write ACE is not
+  # the mode mirror and is still refused, including through the full tree
+  # walk. The same mirrored lines stay a grant on a non-sticky path.
+  local acl_seen
+  INSTALL_FAKE_TREE_STAT="${sticky}"$'\tdir\t0\t1777'
+  INSTALL_FAKE_TREE_GETFACL=$'user::rwx\ngroup::rwx\nother::rwx\n'
+  acl_seen="$(tree_acl_text "$sticky")"
+  if [[ "$acl_seen" != $'user::rwx\ngroup::rwx\nother::rwx' ]]; then
+    echo "install self-test: tree_acl_text ignored INSTALL_FAKE_TREE_GETFACL while the stat hook was set" >&2
+    printf '%s\n' "$acl_seen" >&2
+    exit 1
+  fi
+  if ! check_controlled_path "$sticky" 1 1; then
+    echo "install self-test: root-owned sticky TMPDIR with mirrored group:: and other:: ACL was refused" >&2
+    exit 1
+  fi
+  set +e
+  err="$(check_controlled_path "$fake/scripts" 0 0 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"group::rwx"* ]]; then
+    echo "install self-test: group:: write ACL was accepted on a non-sticky path" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  # Named user before group:: so a non-sticky path reports this ACE.
+  # group:: would otherwise be refused first and hide the named line.
+  INSTALL_FAKE_TREE_GETFACL=$'user::rwx\nuser:1000:rwx\ngroup::rwx\nother::rwx\n'
+  set +e
+  err="$(check_controlled_path "$sticky" 1 1 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"POSIX ACL"* || "$err" != *"user:1000:rwx"* ]]; then
+    echo "install self-test: named-user write ACE on a sticky TMPDIR was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  set +e
+  err="$(verify_root_controlled_tree "$fake" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"POSIX ACL"* || "$err" != *"user:1000:rwx"* ]]; then
+    echo "install self-test: named-user write ACE was skipped when the stat hook was set" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  INSTALL_FAKE_TREE_GETFACL=$'user::rwx\ngroup:1000:rwx\nother::r-x\n'
+  set +e
+  err="$(check_controlled_path "$sticky" 1 1 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 || "$err" != *"group:1000:rwx"* ]]; then
+    echo "install self-test: named-group write ACE on a sticky TMPDIR was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  unset INSTALL_FAKE_TREE_GETFACL
+
+  if [[ "$saved_tmpdir_set" == 1 ]]; then
+    TMPDIR="$saved_tmpdir"
+  else
+    unset TMPDIR
+  fi
+  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL
 }
 
 # Only the self-test process that set the trap cleans up. $$ does not
@@ -2806,6 +3773,18 @@ self_test() {
     echo "install self-test: install_real does not run the owner git calls through runuser" >&2
     exit 1
   fi
+  local tree_unset_at tree_verify_at signers_unset_at signers_owner_at
+  tree_unset_at="$(grep -n -F -m 1 'unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL STAGE_ALLOWED_SIGNERS STAGE_FAKE_SIGNERS_STAT' <<<"$body" | cut -d: -f1 || true)"
+  signers_unset_at="$tree_unset_at"
+  tree_verify_at="$(grep -n -F -m 1 'verify_root_controlled_tree ' <<<"$body" | cut -d: -f1 || true)"
+  signers_owner_at="$(grep -n -F -m 1 'STAGE_CHECK_SIGNERS_OWNER=1' <<<"$body" | cut -d: -f1 || true)"
+  if [[ -z "$tree_unset_at" || -z "$signers_unset_at" || -z "$tree_verify_at" || -z "$owner_call_at" \
+    || -z "$signers_owner_at" \
+    || "$tree_unset_at" -ge "$tree_verify_at" || "$tree_verify_at" -ge "$owner_call_at" \
+    || "$signers_owner_at" -ge "$owner_call_at" || "$tree_unset_at" -ge "$signers_owner_at" ]]; then
+    echo "install self-test: install_real does not clear the tree and signers hooks before the root-tree check" >&2
+    exit 1
+  fi
 
   run_expect_fail install_real
 
@@ -2839,6 +3818,9 @@ self_test() {
   export INSTALL_DRY=1 INSTALL_ALLOW_UNPRIV_COPY=1
   unset INSTALL_FAIL_AT
   export INSTALL_LOG="$tmp/log"
+  assert_no_shell_c
+  assert_rollback_executor_refuses "$tmp"
+  assert_root_controlled_tree "$repo"
   export INSTALL_FAKE_STAT='660 kraken-lcd'
   export INSTALL_FAKE_GETFACL=$'# file: /dev/hidraw0\n# owner: root\n# group: kraken-lcd\nuser::rw-\ngroup::rw-\nother::---\n'
   export INSTALL_FAKE_PIN=/dev/hidraw0
@@ -4290,7 +5272,7 @@ self_test() {
   # Automatic anchor on the dry-run fixture. stdin is closed: a leftover
   # prompt would fail the success case.
   local anchor_repo anchor_ok anchor_out anchor_status anchor_err
-  local anchor_first anchor_head anchor_dirty anchor_prov anchor_ahead
+  local anchor_first anchor_head anchor_dirty anchor_prov anchor_ahead anchor_bare
   local prov_file dash_hash watch_hash view_hash metrics_hash cast_hash anchor_email
   anchor_repo="$repo"
   # Built at runtime so a literal-email scan of the tree stays empty.
@@ -4315,6 +5297,13 @@ self_test() {
   git -C "$anchor_repo" -c user.name='install self-test' -c user.email="$anchor_email" \
     -c core.hooksPath="$(mktemp -d)" commit -m "anchor-subject" >/dev/null
   git -C "$anchor_repo" branch main HEAD
+  # Read-only origin tip. file:// stays on this machine; newer git refuses
+  # that protocol unless the local repo allows it.
+  anchor_bare="$tmp/origin.git"
+  git init --bare "$anchor_bare" >/dev/null
+  git -C "$anchor_repo" config protocol.file.allow always
+  git -C "$anchor_repo" remote add origin "file://${anchor_bare}"
+  git -C "$anchor_repo" push -u origin main >/dev/null 2>&1
   write_real_provenance "$anchor_repo"
   anchor_first="$(git -C "$anchor_repo" rev-list --max-parents=0 HEAD)"
   anchor_head="$(git -C "$anchor_repo" rev-parse HEAD)"
@@ -4365,12 +5354,70 @@ self_test() {
     exit 1
   fi
 
-  # No branch: the explicit ref check refuses before staging.
+  # An allowed-signers file makes the unsigned origin tip fail closed.
+  # A tip signed by a key in that file is accepted. The principal is built
+  # at runtime so the tree contains no literal address.
+  local sign_key signers sign_email
+  sign_key="$tmp/install-sign-key"
+  signers="$tmp/install-signers"
+  sign_email="test$(printf '\x40')example.invalid"
+  ssh-keygen -t ed25519 -f "$sign_key" -N "" -q
+  ssh-keygen -t ed25519 -f "$tmp/install-sign-other" -N "" -q
+  awk -v email="$sign_email" '{ printf "%s namespaces=\"git\" %s %s\n", email, $1, $2 }' \
+    "$tmp/install-sign-other.pub" >"$signers"
+  export STAGE_ALLOWED_SIGNERS="$signers"
+  mkdir -p -- "$tmp/anchor-unsigned"
+  : >"$INSTALL_LOG"
+  INSTALL_DID_STAGE=0
+  anchor_err="$tmp/anchor-unsigned.err"
+  set +e
+  anchored_install "$anchor_repo" "$tmp/anchor-unsigned" "$sys" </dev/null >/dev/null 2>"$anchor_err"
+  anchor_status=$?
+  set -e
+  if [[ "$anchor_status" -eq 0 ]]; then
+    echo "install self-test: unsigned origin/main was accepted with allowed signers" >&2
+    exit 1
+  fi
+  if ! grep -F -q "SSH signature" "$anchor_err"; then
+    echo "install self-test: unsigned tip did not fail signature verification" >&2
+    cat -- "$anchor_err" >&2
+    exit 1
+  fi
+  if [[ "${INSTALL_DID_STAGE:-0}" != 0 ]]; then
+    echo "install self-test: unsigned tip was refused after staging" >&2
+    exit 1
+  fi
+  git -C "$anchor_repo" -c user.name='install self-test' -c user.email="$sign_email" \
+    -c gpg.format=ssh -c user.signingkey="$sign_key" \
+    -c core.hooksPath="$(mktemp -d)" \
+    commit --allow-empty -S -m "signed-tip" >/dev/null
+  git -C "$anchor_repo" push origin HEAD:main >/dev/null 2>&1
+  git -C "$anchor_repo" branch -f main HEAD
+  anchor_head="$(git -C "$anchor_repo" rev-parse HEAD)"
+  write_real_provenance "$anchor_repo"
+  awk -v email="$sign_email" '{ printf "%s namespaces=\"git\" %s %s\n", email, $1, $2 }' \
+    "$sign_key.pub" >"$signers"
+  mkdir -p -- "$tmp/anchor-signed"
+  : >"$INSTALL_LOG"
+  anchor_err="$tmp/anchor-signed.err"
+  set +e
+  anchored_install "$anchor_repo" "$tmp/anchor-signed" "$sys" </dev/null >/dev/null 2>"$anchor_err"
+  anchor_status=$?
+  set -e
+  if [[ "$anchor_status" -ne 0 ]]; then
+    echo "install self-test: SSH-signed origin/main was refused" >&2
+    cat -- "$anchor_err" >&2
+    exit 1
+  fi
+  unset STAGE_ALLOWED_SIGNERS
+
+  # No remote-tracking ref: the explicit ref check refuses before staging.
+  # Deleting local main leaves refs/remotes/origin/main in place.
   local anchor_missing
   anchor_missing="$tmp/anchor-missing"
   mkdir -p -- "$anchor_missing"
   snapshot_tree "$anchor_missing" "$tmp/snap-anchor-missing"
-  git -C "$anchor_repo" branch -D main >/dev/null
+  git -C "$anchor_repo" update-ref -d refs/remotes/origin/main
   : >"$INSTALL_LOG"
   INSTALL_DID_STAGE=0
   anchor_err="$tmp/anchor-missing.err"
@@ -4379,20 +5426,20 @@ self_test() {
   anchor_status=$?
   set -e
   if [[ "$anchor_status" -eq 0 ]]; then
-    echo "install self-test: missing main branch was installed" >&2
+    echo "install self-test: missing origin/main was installed" >&2
     exit 1
   fi
-  if ! grep -F -q "refs/heads/main is not a commit in this repository" "$anchor_err"; then
-    echo "install self-test: missing branch did not fail the explicit ref check" >&2
+  if ! grep -F -q "refs/remotes/origin/main is not a commit in this repository" "$anchor_err"; then
+    echo "install self-test: missing remote-tracking ref did not fail the explicit ref check" >&2
     cat -- "$anchor_err" >&2
     exit 1
   fi
   if [[ "${INSTALL_DID_STAGE:-0}" != 0 ]]; then
-    echo "install self-test: missing branch was refused after staging" >&2
+    echo "install self-test: missing origin/main was refused after staging" >&2
     exit 1
   fi
-  assert_same_tree "$anchor_missing" "$tmp/snap-anchor-missing" "missing branch wrote install files"
-  git -C "$anchor_repo" branch main HEAD
+  assert_same_tree "$anchor_missing" "$tmp/snap-anchor-missing" "missing origin/main wrote install files"
+  git -C "$anchor_repo" update-ref refs/remotes/origin/main "$anchor_head"
 
   # Change a reviewed unit after the review. verify_staged_matches_disk
   # refuses before any destination write.
@@ -4484,10 +5531,10 @@ self_test() {
   anchor_status=$?
   set -e
   if [[ "$anchor_status" -eq 0 ]]; then
-    echo "install self-test: HEAD not contained in main was installed" >&2
+    echo "install self-test: HEAD not contained in origin/main was installed" >&2
     exit 1
   fi
-  if ! grep -F -q "not contained in main" "$anchor_err"; then
+  if ! grep -F -q "not contained in origin/main" "$anchor_err"; then
     echo "install self-test: unlanded HEAD did not fail the ancestor check" >&2
     cat -- "$anchor_err" >&2
     exit 1

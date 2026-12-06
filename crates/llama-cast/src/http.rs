@@ -20,11 +20,12 @@
 //! This file and `service.rs` (the one `TcpListener::bind`) are the only
 //! TCP code in the crate (S18).
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -425,9 +426,34 @@ pub struct ServerConfig {
     pub allow: Allowlist,
     /// Streams served at once.
     pub max_clients: usize,
+    /// Streams from one source address.
+    pub max_clients_per_ip: usize,
     pub limits: Limits,
     /// Longest wait for a connection between watchdog pets.
     pub poll_interval: Duration,
+}
+
+/// Active stream counts. The lock is held only while claiming or releasing.
+#[derive(Debug, Default)]
+struct StreamSlots {
+    total: usize,
+    per_ip: BTreeMap<IpAddr, usize>,
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+fn lock_slots(slots: &Mutex<StreamSlots>) -> MutexGuard<'_, StreamSlots> {
+    slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Counters shared by the acceptor and the workers.
@@ -436,8 +462,27 @@ pub struct Stats {
     denied: AtomicU64,
     busy: AtomicU64,
     active: AtomicUsize,
-    streams: AtomicUsize,
+    slots: Mutex<StreamSlots>,
     subscriptions: AtomicU64,
+}
+
+/// Releases one stream slot, including on an early return.
+pub struct StreamGuard<'a> {
+    stats: &'a Stats,
+    ip: IpAddr,
+}
+
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        let mut slots = lock_slots(&self.stats.slots);
+        slots.total = slots.total.saturating_sub(1);
+        if let Some(count) = slots.per_ip.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                slots.per_ip.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl Stats {
@@ -462,7 +507,32 @@ impl Stats {
     /// Streams running now.
     #[must_use]
     pub fn streams(&self) -> usize {
-        self.streams.load(Ordering::SeqCst)
+        lock_slots(&self.slots).total
+    }
+
+    /// Claim a stream slot for `ip` when both the global cap and the per-address
+    /// cap have room. The guard releases both counts on drop. IPv4-mapped IPv6
+    /// is counted as its IPv4 address.
+    #[must_use]
+    pub fn claim_stream(
+        &self,
+        ip: IpAddr,
+        max_clients: usize,
+        max_per_ip: usize,
+    ) -> Option<StreamGuard<'_>> {
+        let ip = canonical_ip(ip);
+        let mut slots = lock_slots(&self.slots);
+        if slots.total >= max_clients {
+            return None;
+        }
+        let count = slots.per_ip.get(&ip).copied().unwrap_or(0);
+        if count >= max_per_ip {
+            return None;
+        }
+        slots.total += 1;
+        slots.per_ip.insert(ip, count + 1);
+        drop(slots);
+        Some(StreamGuard { stats: self, ip })
     }
 }
 
@@ -471,6 +541,7 @@ struct Worker {
     stats: Arc<Stats>,
     limits: Limits,
     max_clients: usize,
+    max_clients_per_ip: usize,
     stop: Arc<AtomicBool>,
 }
 
@@ -486,6 +557,7 @@ pub fn serve(
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let max_clients = cfg.max_clients.max(1);
+    let max_clients_per_ip = cfg.max_clients_per_ip.max(1);
     let max = max_clients + CONTROL_WORKERS;
     let (tx, rx) = sync_channel::<TcpStream>(max);
     let rx = Arc::new(Mutex::new(rx));
@@ -497,6 +569,7 @@ pub fn serve(
             stats: Arc::clone(&stats),
             limits: cfg.limits,
             max_clients,
+            max_clients_per_ip,
             stop: Arc::clone(&stop),
         };
         workers.push(thread::spawn(move || worker.run(&rx)));
@@ -693,14 +766,14 @@ impl Worker {
     }
 
     fn stream(&self, stream: &mut TcpStream) {
-        let claimed = self
+        let ip = stream
+            .peer_addr()
+            .map(|peer| peer.ip())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let Some(_guard) = self
             .stats
-            .streams
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < self.max_clients).then_some(n + 1)
-            })
-            .is_ok();
-        if !claimed {
+            .claim_stream(ip, self.max_clients, self.max_clients_per_ip)
+        else {
             self.stats.busy.fetch_add(1, Ordering::Relaxed);
             let status = "503 Service Unavailable";
             send(
@@ -712,9 +785,8 @@ impl Worker {
                 false,
             );
             return;
-        }
+        };
         self.copy_stream(stream);
-        self.stats.streams.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn copy_stream(&self, stream: &mut TcpStream) {
@@ -745,16 +817,29 @@ impl Worker {
             &format!("stream: start for {peer}"),
         );
         let _ = stream.set_write_timeout(Some(self.limits.stream_write_timeout));
-        if stream.write_all(stream_head().as_bytes()).is_err() {
-            return;
+        let head = stream_head();
+        match write_stream_bytes(stream, head.as_bytes(), self.limits.stream_write_timeout) {
+            StreamWrite::Idle => {
+                log_idle(&peer);
+                drop(source);
+                return;
+            }
+            StreamWrite::Failed => return,
+            StreamWrite::Done => {}
         }
         let mut buf = vec![0_u8; 64 * 1024];
         while !self.stop.load(Ordering::SeqCst) {
             match source.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if stream.write_all(&buf[..n]).is_err() {
-                        break;
+                    match write_stream_bytes(stream, &buf[..n], self.limits.stream_write_timeout) {
+                        StreamWrite::Done => {}
+                        StreamWrite::Idle => {
+                            log_idle(&peer);
+                            drop(source);
+                            return;
+                        }
+                        StreamWrite::Failed => break,
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -768,6 +853,48 @@ impl Worker {
             &format!("stream: end for {peer}"),
         );
     }
+}
+
+enum StreamWrite {
+    Done,
+    Idle,
+    Failed,
+}
+
+fn log_idle(peer: &str) {
+    log::emit(
+        &mut log::Stderr,
+        Priority::Info,
+        &format!("stream: idle timeout for {peer}"),
+    );
+}
+
+/// Write `data`, resetting the idle clock on each successful chunk. A write
+/// timeout or a stall longer than `timeout` is [`StreamWrite::Idle`].
+fn write_stream_bytes(stream: &mut TcpStream, data: &[u8], timeout: Duration) -> StreamWrite {
+    let mut offset = 0;
+    let mut last_progress = Instant::now();
+    while offset < data.len() {
+        if last_progress.elapsed() > timeout {
+            return StreamWrite::Idle;
+        }
+        match stream.write(&data[offset..]) {
+            Ok(0) => return StreamWrite::Failed,
+            Ok(n) => {
+                offset += n;
+                last_progress = Instant::now();
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                return StreamWrite::Idle;
+            }
+            Err(_) => return StreamWrite::Failed,
+        }
+    }
+    StreamWrite::Done
 }
 
 /// The stream response head: close-delimited, no `Content-Length` (live,

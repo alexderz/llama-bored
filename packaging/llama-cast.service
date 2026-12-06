@@ -12,14 +12,18 @@
 # of `listen` plus udp:1900. The config is checked in process; these lines
 # are the kernel's copy of the same rule. Change both together with a
 # drop-in (an empty `IPAddressAllow=` or `SocketBindAllow=` first resets
-# the list), e.g. for a 192.168.1.0/24 LAN and port 19480:
+# the list). The shipped list is loopback plus the SSDP group. Add the
+# TV's /32, e.g. for 192.168.1.40 and port 19480:
 #   [Service]
 #   IPAddressAllow=
-#   IPAddressAllow=192.168.1.0/24 239.255.255.250/32
+#   IPAddressAllow=192.168.1.40/32 127.0.0.1/32 239.255.255.250/32
 #   SocketBindAllow=
 #   SocketBindAllow=tcp:19480
 #   SocketBindAllow=udp:1900
-# The firewall must also let the LAN reach udp/1900 and tcp/<port>.
+# The firewall must also let that TV reach udp/1900 and tcp/<port>.
+# tty11 includes prompt and output text while [tty] show_text = true
+# (the watch.toml default). llama-cast refuses to run in that case unless
+# cast.toml sets stream_text = true.
 #
 # ffmpeg runs as a child under this same sandbox; libx264 encodes with
 # MemoryDenyWriteExecute=yes and the @system-service filter (tested with
@@ -74,7 +78,7 @@ ProcSubset=pid
 DevicePolicy=closed
 DeviceAllow=/dev/vcsa11 r
 RestrictAddressFamilies=AF_INET AF_UNIX
-IPAddressAllow=192.168.0.0/16 127.0.0.1/32 239.255.255.250/32
+IPAddressAllow=127.0.0.1/32 239.255.255.250/32
 IPAddressDeny=any
 SocketBindAllow=tcp:19478
 SocketBindAllow=udp:1900

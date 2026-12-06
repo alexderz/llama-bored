@@ -3,8 +3,12 @@
 # LAN-exposed by design. It announces a DLNA/UPnP MediaServer over SSDP
 # (udp/1900) and serves the tty11 dashboard as MPEG-TS video (1920x1080,
 # H.264) to the networks below and to nobody else. Anyone allowed can watch
-# what tty11 shows: model names, rates, context use, host load. It carries
-# no prompt or output text; the dashboard shows none.
+# what tty11 shows: model names, rates, context use, host load.
+# tty11 (and the grid file) includes the IN/OUT prompt and completion
+# panels whenever [tty] show_text = true in watch.toml, which is the
+# default. Any allowed peer can read prompt and output text unless
+# [tty] show_text = false. Set stream_text = true below only when you
+# mean to cast that text.
 #
 # tty mode reads /dev/vcsa11 (read-only). grid mode reads the grid file
 # (the llama-view group can already read that directory). It also reads the
@@ -22,12 +26,11 @@ listen = "0.0.0.0:19478"
 
 # CIDR allowlist, checked for every connection before a byte is read and
 # for every SSDP search before it is answered. Host bits must be zero and
-# /0 is refused. 1..=32 entries. The shipped value is an example: every
-# 192.168.x.x host plus loopback. Narrow it to your LAN or to the TVs, for
-# example ["192.168.1.0/24"] or ["192.168.1.40/32", "192.168.1.41/32"].
+# /0 is refused. 1..=32 entries. The shipped value is loopback only. Add
+# the TV's /32, for example ["192.168.1.40/32", "127.0.0.1/32"].
 # Keep this equal to IPAddressAllow= in llama-cast.service (which also
 # lists the SSDP group 239.255.255.250/32).
-allow = ["192.168.0.0/16", "127.0.0.1/32"]
+allow = ["127.0.0.1/32"]
 
 # This host's LAN address: SSDP joins the multicast group and announces on
 # it, and it is the address in every URL the TV is given. Required when
@@ -51,6 +54,19 @@ fps = 2
 
 # Viewers at once, 1..=4. One more is answered 503.
 max_clients = 2
+
+# Streams from one source address, 1..=max_clients. The default is 1, so
+# one TV cannot open every slot.
+# max_clients_per_ip = 1
+
+# Seconds a stream may go without accepting a write, 5..=300. A client
+# that stops reading is dropped and its encoder is killed.
+# stream_idle_timeout_s = 15
+
+# Cast prompt and output text. false (the default) refuses to run while
+# watch.toml has [tty] show_text = true, and warns when that file is
+# missing or unreadable. Set true only to cast the IN/OUT panels on purpose.
+# stream_text = false
 
 # Constant video bitrate in kbit/s, 500..=20000, or 0 for none. A still
 # dashboard encodes to a few kbit/s; a TV that waits for a fixed amount of

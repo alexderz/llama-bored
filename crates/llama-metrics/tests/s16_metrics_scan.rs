@@ -5,10 +5,12 @@
 //! - no `/proc` (except `/proc/self`), `/sys`, `/dev`, hidraw, USB, i2c,
 //!   the Kraken's vendor id (1e71), NVML, or any llama/HTTP client URL;
 //! - no outbound socket, no process spawn, no `unsafe`, no libc;
-//! - the only absolute path literal is the route `/metrics`; the snapshot
-//!   path is `llama_core::wire::SNAPSHOT_PATH`, never a literal;
+//! - absolute path literals are the route `/metrics` and, in `config.rs`
+//!   only, the systemd unit and its drop-in directory (read by `check`);
+//!   the snapshot path is `llama_core::wire::SNAPSHOT_PATH`, never a literal;
 //! - file reads only in `snapshot.rs` (the snapshot) and `config.rs` (the
-//!   `--config` argument, once at start); no file writes anywhere;
+//!   `--config` argument, and the unit read used by `check`); no file writes
+//!   anywhere;
 //! - `TcpListener` only in `http.rs` and `service.rs`, and exactly one
 //!   `TcpListener::bind`, in `service.rs`;
 //! - the manifest's dependencies are pinned.
@@ -23,7 +25,14 @@ use std::path::{Path, PathBuf};
 const FS_READ_FILES: &[&str] = &["snapshot.rs", "config.rs"];
 const LISTENER_FILES: &[&str] = &["http.rs", "service.rs"];
 const BIND_FILE: &str = "service.rs";
-const ALLOWED_PATH_LITERALS: &[&str] = &["/metrics"];
+const ALLOWED_PATH_LITERALS: &[&str] = &[
+    "/metrics",
+    // `llama-metrics check` reads the unit and sorted `*.conf` drop-ins to
+    // compare `IPAddressAllow=` with `allow`. `run` does not open them.
+    // The literals live in `config.rs` (`METRICS_UNIT_PATH`, `METRICS_DROPIN_DIR`).
+    "/etc/systemd/system/llama-metrics.service",
+    "/etc/systemd/system/llama-metrics.service.d",
+];
 const DEPENDENCIES: &[&str] = &[
     "llama-core",
     "rustix",
@@ -130,9 +139,26 @@ fn metrics_dependencies_are_pinned() {
     );
 }
 
+/// The unit paths contain the letters `/sys` inside `systemd`. Drop those
+/// allowed literals before the sensitive-token scan so that substring is
+/// not read as sysfs. A real `/sys` path is still flagged.
+fn without_allowed_unit_paths(code: &str) -> String {
+    let mut paths: Vec<&str> = ALLOWED_PATH_LITERALS
+        .iter()
+        .copied()
+        .filter(|path| path.starts_with("/etc/"))
+        .collect();
+    paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    let mut out = code.to_owned();
+    for path in paths {
+        out = out.replace(path, "");
+    }
+    out
+}
+
 fn scan(rel: &str, text: &str) -> Vec<String> {
     let code = strip_comments(text);
-    let lower = code.to_ascii_lowercase();
+    let lower = without_allowed_unit_paths(&code).to_ascii_lowercase();
     let mut hits = Vec::new();
     for token in [
         "/sys",

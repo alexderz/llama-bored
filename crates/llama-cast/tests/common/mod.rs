@@ -61,6 +61,9 @@ pub struct FakeLive {
     pub fail: bool,
     /// The encoder was already refused at start, so the server stays quiet.
     pub refused: bool,
+    /// Fill every read at once. The idle-timeout test uses this so a stalled
+    /// client fills the socket window inside the test budget.
+    pub fast: bool,
 }
 
 impl FakeLive {
@@ -70,16 +73,22 @@ impl FakeLive {
             closed: Arc::new(AtomicUsize::new(0)),
             fail: false,
             refused: false,
+            fast: false,
         }
     }
 }
 
 struct FakeStream {
     closed: Arc<AtomicUsize>,
+    fast: bool,
 }
 
 impl Read for FakeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.fast {
+            buf.fill(0x47);
+            return Ok(buf.len());
+        }
         thread::sleep(Duration::from_millis(10));
         let chunk = [0x47_u8; 188];
         let n = chunk.len().min(buf.len());
@@ -106,6 +115,7 @@ impl Live for FakeLive {
         self.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeStream {
             closed: Arc::clone(&self.closed),
+            fast: self.fast,
         }))
     }
 }
@@ -139,6 +149,16 @@ pub fn fast_limits() -> Limits {
 }
 
 pub fn spawn(allow: &[&str], max_clients: usize, limits: Limits, live: FakeLive) -> Harness {
+    spawn_limited(allow, max_clients, max_clients, limits, live)
+}
+
+pub fn spawn_limited(
+    allow: &[&str],
+    max_clients: usize,
+    max_clients_per_ip: usize,
+    limits: Limits,
+    live: FakeLive,
+) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
     let addr = listener.local_addr().expect("addr");
     let stats = Arc::new(Stats::default());
@@ -149,6 +169,7 @@ pub fn spawn(allow: &[&str], max_clients: usize, limits: Limits, live: FakeLive)
     let cfg = ServerConfig {
         allow: allowlist(allow),
         max_clients,
+        max_clients_per_ip,
         limits,
         poll_interval: Duration::from_millis(20),
     };

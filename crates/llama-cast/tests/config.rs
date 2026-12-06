@@ -6,7 +6,8 @@ use std::net::Ipv4Addr;
 
 use llama_cast::acl::CidrError;
 use llama_cast::config::{
-    Config, ConfigError, DEFAULT_GRID, Font, Palette, Source, expand, host_label,
+    Config, ConfigError, DEFAULT_GRID, Font, Palette, Source, StreamTextGate, WATCH_CONFIG_PATH,
+    WatchTextState, expand, gate_stream_text, host_label, inspect_watch_show_text,
 };
 use llama_cast::encoder::{Codec, EncoderChoice, Settings};
 use llama_cast::service::{Command, parse_args};
@@ -62,6 +63,9 @@ fn defaults_fill_everything_but_listen_and_allow() {
     assert_eq!(cfg.item_title("box1"), "tty11 on box1");
     assert_eq!(cfg.fps, 2);
     assert_eq!(cfg.max_clients, 2);
+    assert_eq!(cfg.max_clients_per_ip, 1);
+    assert_eq!(cfg.stream_idle_timeout_s, 15);
+    assert!(!cfg.stream_text);
     assert_eq!(
         cfg.encode_settings(),
         Settings {
@@ -527,4 +531,141 @@ fn source_and_grid_keys() {
     assert_eq!(cfg.grid.to_str(), Some(fits.as_str()));
     let err = Config::from_toml(&format!("{bare}source_mode = \"grid\"\n"));
     assert!(matches!(err, Err(ConfigError::Parse(_))), "{err:?}");
+}
+
+#[test]
+fn per_ip_idle_and_stream_text_bounds() {
+    assert!(matches!(
+        with("max_clients = 2", "max_clients = 2\nmax_clients_per_ip = 0"),
+        Err(ConfigError::MaxClientsPerIp)
+    ));
+    assert!(matches!(
+        with("max_clients = 2", "max_clients = 2\nmax_clients_per_ip = 3"),
+        Err(ConfigError::MaxClientsPerIp)
+    ));
+    assert_eq!(
+        with("max_clients = 2", "max_clients = 2\nmax_clients_per_ip = 2")
+            .unwrap()
+            .max_clients_per_ip,
+        2
+    );
+    assert_eq!(
+        with("max_clients = 2", "max_clients = 1\nmax_clients_per_ip = 1")
+            .unwrap()
+            .max_clients_per_ip,
+        1
+    );
+    assert!(matches!(
+        with("fps = 2", "fps = 2\nstream_idle_timeout_s = 4"),
+        Err(ConfigError::StreamIdleTimeout)
+    ));
+    assert!(matches!(
+        with("fps = 2", "fps = 2\nstream_idle_timeout_s = 301"),
+        Err(ConfigError::StreamIdleTimeout)
+    ));
+    assert_eq!(
+        with("fps = 2", "fps = 2\nstream_idle_timeout_s = 5")
+            .unwrap()
+            .stream_idle_timeout_s,
+        5
+    );
+    assert_eq!(
+        with("fps = 2", "fps = 2\nstream_idle_timeout_s = 300")
+            .unwrap()
+            .stream_idle_timeout_s,
+        300
+    );
+    assert!(
+        with("fps = 2", "fps = 2\nstream_text = true")
+            .unwrap()
+            .stream_text
+    );
+}
+
+#[test]
+fn watch_show_text_gates_the_stream() {
+    let dir = common::scratch("watch-text");
+    let path = dir.join("watch.toml");
+    assert!(matches!(
+        inspect_watch_show_text(&path),
+        WatchTextState::Unknown(_)
+    ));
+    std::fs::write(&path, "[tty]\nshow_text = false\n").unwrap();
+    assert_eq!(inspect_watch_show_text(&path), WatchTextState::Off);
+    std::fs::write(&path, "[tty]\nshow_text = true\n").unwrap();
+    assert_eq!(inspect_watch_show_text(&path), WatchTextState::On);
+    std::fs::write(&path, "listen = \"127.0.0.1:1\"\n").unwrap();
+    assert_eq!(
+        inspect_watch_show_text(&path),
+        WatchTextState::On,
+        "an omitted [tty] is the watch default, which shows text"
+    );
+    std::fs::write(&path, "[tty]\nfont = \"12x24\"\n").unwrap();
+    assert_eq!(inspect_watch_show_text(&path), WatchTextState::On);
+    std::fs::write(&path, "[tty]\nshow_text = \"yes\"\n").unwrap();
+    assert!(matches!(
+        inspect_watch_show_text(&path),
+        WatchTextState::Unknown(_)
+    ));
+    std::fs::write(&path, "tty = 1\n").unwrap();
+    assert!(matches!(
+        inspect_watch_show_text(&path),
+        WatchTextState::Unknown(_)
+    ));
+    std::fs::write(&path, "not toml").unwrap();
+    assert!(matches!(
+        inspect_watch_show_text(&path),
+        WatchTextState::Unknown(_)
+    ));
+    std::fs::write(&path, format!("# {}\n", "x".repeat(70 * 1024))).unwrap();
+    assert!(matches!(
+        inspect_watch_show_text(&path),
+        WatchTextState::Unknown(_)
+    ));
+    assert!(matches!(
+        inspect_watch_show_text(&dir),
+        WatchTextState::Unknown(_)
+    ));
+
+    let on = WatchTextState::On;
+    let off = WatchTextState::Off;
+    let unknown = WatchTextState::Unknown("missing".to_owned());
+    assert_eq!(gate_stream_text(&on, true), StreamTextGate::Allow);
+    assert_eq!(gate_stream_text(&unknown, true), StreamTextGate::Allow);
+    assert_eq!(gate_stream_text(&off, false), StreamTextGate::Allow);
+    match gate_stream_text(&on, false) {
+        StreamTextGate::Deny(message) => {
+            assert!(!message.starts_with('/'), "{message}");
+            assert!(message.contains("show_text enabled"), "{message}");
+            assert!(message.contains("default true"), "{message}");
+            assert!(message.contains("prompt and output text"), "{message}");
+            assert!(message.contains("tty11"), "{message}");
+            assert!(message.contains(WATCH_CONFIG_PATH), "{message}");
+            assert!(message.contains("stream_text = true"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    match gate_stream_text(&unknown, false) {
+        StreamTextGate::Warn(message) => {
+            assert!(message.starts_with("warning:"), "{message}");
+            assert!(message.contains("show_text = false"), "{message}");
+            assert!(message.contains(WATCH_CONFIG_PATH), "{message}");
+            assert!(message.contains("stream_text = true"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_linked_watch_config_is_unreadable() {
+    let dir = common::scratch("watch-link");
+    let real = dir.join("real.toml");
+    std::fs::write(&real, "[tty]\nshow_text = false\n").unwrap();
+    let link = dir.join("watch.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(
+        matches!(inspect_watch_show_text(&link), WatchTextState::Unknown(_)),
+        "a symlink watch.toml must not be followed"
+    );
+    assert_eq!(inspect_watch_show_text(&real), WatchTextState::Off);
 }
