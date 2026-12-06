@@ -1279,7 +1279,7 @@ signers_meta() {
 # --omit-header --numeric text for the signers file and its parent.
 # install_real unsets it. The stat hook does not skip this check.
 signers_acl_text() {
-  local path=$1
+  local path=$1 text line have_user=0 have_group=0 have_other=0
   if [[ -v STAGE_FAKE_SIGNERS_GETFACL ]]; then
     printf '%s\n' "$STAGE_FAKE_SIGNERS_GETFACL"
     return 0
@@ -1288,10 +1288,24 @@ signers_acl_text() {
     echo "stage.sh: getfacl is not available; cannot verify POSIX ACLs" >&2
     return 1
   fi
-  if ! getfacl --absolute-names --omit-header --numeric -- "$path"; then
+  if ! text="$(getfacl --absolute-names --omit-header --numeric -- "$path")"; then
     echo "stage.sh: getfacl failed for $path" >&2
     return 1
   fi
+  # A getfacl that exits 0 always prints user::, group:: and other::. Missing
+  # any of them means the output is empty or incomplete, not a clean ACL.
+  while IFS= read -r line; do
+    case "$line" in
+      user::*) have_user=1 ;;
+      group::*) have_group=1 ;;
+      other::*) have_other=1 ;;
+    esac
+  done <<<"$text"
+  if (( have_user == 0 || have_group == 0 || have_other == 0 )); then
+    echo "stage.sh: getfacl returned no base ACL entries for $path" >&2
+    return 1
+  fi
+  printf '%s\n' "$text"
 }
 
 # 0 when the line grants write to someone other than the owning user::
@@ -2260,6 +2274,26 @@ EOF
   if ! grep -F -q "getfacl is not available" "$tmp/signer-nogetfacl.err"; then
     echo "stage self-test: missing getfacl was not named" >&2
     cat -- "$tmp/signer-nogetfacl.err" >&2
+    exit 1
+  fi
+
+  # getfacl exiting 0 with no output is not proof of a clean ACL.
+  printf '#!/bin/sh\nexit 0\n' >"$acl_bin/getfacl"
+  chmod 755 "$acl_bin/getfacl"
+  STAGE_FAKE_SIGNERS_STAT="${signers}"$'\tfile\t0\t0644'$'\n'"${parent}"$'\tdir\t0\t0755'
+  PATH="$acl_bin:/usr/bin:/bin"
+  hash -r
+  if signers_path_ok "$signers" >"$tmp/signer-emptygetfacl.err" 2>&1; then
+    PATH="$saved_path"
+    hash -r
+    echo "stage self-test: empty getfacl output was accepted for allowed signers" >&2
+    exit 1
+  fi
+  PATH="$saved_path"
+  hash -r
+  if ! grep -F -q "getfacl returned no base ACL entries" "$tmp/signer-emptygetfacl.err"; then
+    echo "stage self-test: empty getfacl output was not named" >&2
+    cat -- "$tmp/signer-emptygetfacl.err" >&2
     exit 1
   fi
   unset STAGE_CHECK_SIGNERS_OWNER STAGE_FAKE_SIGNERS_STAT STAGE_FAKE_SIGNERS_GETFACL

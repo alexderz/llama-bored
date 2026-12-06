@@ -2416,7 +2416,7 @@ acl_line_grants_nonroot_write() {
 }
 
 tree_acl_text() {
-  local path=$1
+  local path=$1 text line have_user=0 have_group=0 have_other=0
   if [[ -v INSTALL_FAKE_TREE_GETFACL ]]; then
     printf '%s\n' "$INSTALL_FAKE_TREE_GETFACL"
     return 0
@@ -2425,10 +2425,24 @@ tree_acl_text() {
     echo "getfacl is not available; cannot verify POSIX ACLs" >&2
     return 1
   fi
-  if ! getfacl --absolute-names --omit-header --numeric -- "$path"; then
+  if ! text="$(getfacl --absolute-names --omit-header --numeric -- "$path")"; then
     echo "getfacl failed for $path" >&2
     return 1
   fi
+  # A getfacl that exits 0 always prints user::, group:: and other::. Missing
+  # any of them means the output is empty or incomplete, not a clean ACL.
+  while IFS= read -r line; do
+    case "$line" in
+      user::*) have_user=1 ;;
+      group::*) have_group=1 ;;
+      other::*) have_other=1 ;;
+    esac
+  done <<<"$text"
+  if (( have_user == 0 || have_group == 0 || have_other == 0 )); then
+    echo "getfacl returned no base ACL entries for $path" >&2
+    return 1
+  fi
+  printf '%s\n' "$text"
 }
 
 # sticky_ok is 1 only for the TMPDIR leaf. need_dir is 1 for TMPDIR and
@@ -3379,6 +3393,31 @@ assert_rollback_executor_refuses() {
     echo "install self-test: rollback symlink escape changed the outside file" >&2
     exit 1
   fi
+  # A parent symlink whose target is still inside dest is refused too: only
+  # the -L walk sees it, because realpath -m resolves to a path under dest.
+  mkdir -p -- "$dest/etc/real"
+  printf 'inside-keep\n' >"$dest/etc/real/f"
+  ln -s -- "$dest/etc/real" "$dest/etc/link"
+  set +e
+  (
+    execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/link/f\n' "$dest"
+  ) >"$err" 2>&1
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: rollback executor followed an in-dest parent symlink" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  if ! grep -F -q "refusing rollback path" "$err"; then
+    echo "install self-test: in-dest parent symlink was not refused" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  if [[ "$(cat -- "$dest/etc/real/f")" != "inside-keep" ]]; then
+    echo "install self-test: in-dest parent symlink escaped the rollback guard" >&2
+    exit 1
+  fi
   execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/llama-bored/config.toml\n' "$dest"
   if [[ -e "$dest/etc/llama-bored/config.toml" ]]; then
     echo "install self-test: allowed rm under dest did not run" >&2
@@ -3757,6 +3796,26 @@ assert_root_controlled_tree() {
     printf '%s\n' "$err" >&2
     exit 1
   fi
+
+  # getfacl exiting 0 with no output is not proof of a clean ACL.
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  printf '#!/bin/sh\nexit 0\n' >"$tool_bin/getfacl"
+  chmod 755 "$tool_bin/getfacl"
+  INSTALL_FAKE_TREE_STAT="${repo}/scripts"$'\tdir\t0\t0755'
+  PATH="$tool_bin:/usr/bin:/bin"
+  hash -r
+  set +e
+  err="$(check_controlled_path "$repo/scripts" 0 0 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL
+  if [[ "$status" -eq 0 || "$err" != *"getfacl returned no base ACL entries"* ]]; then
+    echo "install self-test: empty getfacl output was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
   if [[ "$saved_tmpdir_set" == 1 ]]; then
     TMPDIR="$saved_tmpdir"
   else
@@ -3812,6 +3871,43 @@ assert_hidraw_acl_fail_closed() {
   unset INSTALL_FAKE_GETFACL
   if [[ "$status" -ne 1 ]]; then
     echo "install self-test: clean hidraw ACL was treated as a named user or a failure" >&2
+    exit 1
+  fi
+
+  # The wrapper refuses when getfacl cannot answer, not only the probe.
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  PATH="$tool_bin"
+  hash -r
+  set +e
+  err="$(refuse_hidraw_user_acl /dev/hidraw0 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  if [[ "$status" -eq 0 || "$err" != *"cannot verify POSIX ACL"* ]]; then
+    echo "install self-test: refuse_hidraw_user_acl accepted a missing getfacl" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  # Every hidraw node in apply_from_staging must go through the wrapper. A
+  # bare `if hidraw_has_user_acl` discards exit 2 and fails open, so the
+  # apply path may not call the probe directly at all.
+  local body count name
+  body="$(awk '/^apply_from_staging\(\) \{/{on=1} on{print} on && /^\}/{exit}' "$ROOT/scripts/install.sh")"
+  if [[ -z "$body" ]]; then
+    echo "install self-test: could not read apply_from_staging" >&2
+    exit 1
+  fi
+  for name in node aura_node kbd_node; do
+    if ! grep -F -q "refuse_hidraw_user_acl \"\$$name\"" <<<"$body"; then
+      echo "install self-test: apply_from_staging does not refuse a user ACL on \$$name" >&2
+      exit 1
+    fi
+  done
+  count="$(grep -F -c 'hidraw_has_user_acl' <<<"$body" || true)"
+  if [[ "$count" != "0" ]]; then
+    echo "install self-test: apply_from_staging calls hidraw_has_user_acl directly ($count)" >&2
     exit 1
   fi
 }

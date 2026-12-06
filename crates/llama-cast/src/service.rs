@@ -249,10 +249,6 @@ fn enforce_stream_text(config: &Config) -> Result<(), i32> {
     let state = inspect_watch_show_text(Path::new(WATCH_CONFIG_PATH));
     match gate_stream_text(&state, config.stream_text) {
         StreamTextGate::Allow => Ok(()),
-        StreamTextGate::Warn(message) => {
-            log::emit(&mut log::Stderr, Priority::Warning, &message);
-            Ok(())
-        }
         StreamTextGate::Deny(message) => {
             err(&message);
             Err(EXIT_CONFIG)

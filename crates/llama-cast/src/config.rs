@@ -588,8 +588,6 @@ pub enum WatchTextState {
 pub enum StreamTextGate {
     /// Proceed.
     Allow,
-    /// Proceed, and show this `warning:` line.
-    Warn(String),
     /// Refuse with this error. `check` and `run` exit 2.
     Deny(String),
 }
