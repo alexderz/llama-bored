@@ -181,9 +181,13 @@ sudo systemctl restart kraken-lcd
   before a byte is read; the unit's `IPAddressAllow=` (with
   `IPAddressDeny=any`) makes the kernel enforce the same list. `/0` and
   networks with host bits set are refused. The shipped example admits
-  `192.168.0.0/16` and loopback; narrow it to your LAN.
-- **Nothing sensitive to reach.** It reads only the snapshot (which carries no
-  llama text) and its config, and runs as its own user. The unit gives it
+  loopback (`127.0.0.1/32`) only. Add the Prometheus host's `/32`.
+  `llama-metrics check` reads the unit and its `*.conf` drop-ins (file-name
+  byte order; an empty `IPAddressAllow=` clears the list) and warns when
+  that effective set disagrees with `allow`. `run` does not read the unit.
+- **Nothing sensitive to reach.** `run` reads only the snapshot (which carries no
+  llama text) and its config. `check` also reads the systemd unit and its
+  drop-ins, read-only. It runs as its own user. The unit gives it
   `PrivateDevices=yes`, no `/proc` beyond its own and no `/sys`
   (`InaccessiblePaths=/sys`). That it makes no outbound connections, opens no
   hidraw or USB node and writes no files is enforced in code by fence S16;
@@ -199,8 +203,9 @@ sudo systemctl restart kraken-lcd
 - **Off by default.** The installer installs it but never enables it.
 - **What it can reach.** It reads tty11's screen buffer (`/dev/vcsa11`,
   read-only, through the `llama-view` group), the console font, the machine
-  id (to derive a stable device id; the id itself is never sent) and its
-  config. It writes no files and connects to nothing. Fence S18 pins all of
+  id (to derive a stable device id; the id itself is never sent), its
+  config, and llama-watch's config (read-only, to see whether tty11 is
+  showing prompt text). It writes no files and connects to nothing. Fence S18 pins all of
   this in the source: one TCP listener and one UDP socket on port 1900, no
   outbound connection, no `/sys`, hidraw, USB or NVML, and exactly one
   process spawn: the configured `ffmpeg` with a fixed argument list and an
@@ -214,7 +219,13 @@ sudo systemctl restart kraken-lcd
   body caps, deadlines, a client cap (one `ffmpeg` per viewer), and only the
   DLNA actions a player needs.
 - **By design, anyone in `allow` can watch tty11,** including the IN/OUT
-  text when `show_text` is on. Narrow `allow` to the TVs, or turn text off.
+  text when `[tty] show_text` is on (the watch default). The shipped
+  `allow` is loopback. Add the TV's `/32`, or set `show_text = false`.
+  With text left on, or when watch.toml cannot be confirmed, `check` and
+  `run` refuse unless `stream_text = true`.
+  One source address holds `max_clients_per_ip` streams (default 1). A
+  viewer that stops reading is dropped after `stream_idle_timeout_s`
+  (default 15 seconds) and its encoder is killed.
 
 ## Other failure behaviour
 
@@ -255,7 +266,7 @@ anomalies. Nothing on the device needs cleaning up after uninstall.
 | RR3 | The device is opened before safety checks | All sysfs checks run before any open; no detach, configure or reset call sites | **Closed** |
 | RR4 | Bucket memory might be flash (wear) | Power-cycle test: it is RAM | **Retired** |
 | RR5 | A broken runtime could stop `ExecStopPost` from restoring stock | One native binary on glibc; `restore-stock` uses no optional libraries | **Closed** |
-| RR6 | The build tree and toolchain are writable by the build user, whose build root installs | The installer refuses a dirty tree, an unreleased HEAD, or a hash mismatch, and root never runs git or cargo. This protects against accidents, not against a compromised build account | **Accepted** |
+| RR6 | The build tree and toolchain are writable by the build user, whose build root installs | The installer refuses a dirty tree, a HEAD that is not an ancestor of the published `origin/main` tip (read-only `ls-remote`, matched to `refs/remotes/origin/main`), a hash mismatch, or a tree whose ancestors, the `target/` directory, `target/check-provenance.txt`, or the files inside `scripts/`, `packaging/`, `target/release/`, and `.git/` are not root-owned, are symlinks, are group- or world-writable, or carry a named POSIX write ACL. `find` and `getfacl` must both succeed; a missing or failing command is a refusal, not an empty result. `.git` must be a real directory. On a root-owned sticky `TMPDIR` leaf, mirrored `group::` and `other::` lines are allowed. `TMPDIR` (or `/tmp`) must be root-owned; only its leaf may be group-writable, and only with the sticky bit. The review runs git in a clean environment, pins `safe.directory` and `core.sshCommand` to `/usr/bin/ssh -F /dev/null` with `ProxyCommand` and `LocalCommand` off, and refuses `refs/replace`, a gitfile, `commondir`, grafts, alternates, `.git/config.worktree`, `[include]` or `[includeIf]`, or a repo `sshCommand`, `insteadOf`, `worktree`, or `worktreeConfig`. When `/etc/llama-bored/allowed_signers` is present, that tip's SSH signature must verify; a symlink there is refused, and the file and its parent must be root-owned, not group- or world-writable, and free of a POSIX write ACL (`getfacl` must succeed). When `/etc/llama-bored/allowed_signers` is absent (the default), `ls-remote` provides publication-provenance against local accidents only (relying on the origin/TLS response) rather than cryptographic origin authentication. Root never runs git or cargo. This protects against accidents. It does not protect against a fully compromised root, or a compromised origin that holds a trusted signing key. A local `refs/heads/main` by itself is not the anchor | **Accepted** |
 | RR7 | A class-wide `DeviceAllow=char-hidraw` would let the writer open every hidraw node (keyboards and so on) | Closed by pinning: udev adds `/dev/kraken-lcd/hid` for the cooler's node only, the writer unit's single hidraw grant is `DeviceAllow=/dev/kraken-lcd/hid`, and the installer checks that the symlink resolves to that node. The writer cross-checks the node against the cooler's sysfs path before opening it (S1). Trade-off: after a USB re-enumeration the writer needs a restart | **Closed** |
 | RR7b | The Aura controller's and the keyboard lighting interface's hidraw nodes may also be world-writable or `uaccess`-tagged by distro or OpenRGB rules | `94-llama-light-hidraw.rules` sorts after them, sets `0660 root:llama-light` and strips `uaccess`; the unit is pinned to `/dev/llama-light/aura` and `/dev/llama-light/keyboard`. Both are checked against sysfs before the open and `fstat` after it; the keyboard's usage page is checked too | **Closed** |
 | RR7c | The writer unit's usbfs grant, `DeviceAllow=char-usb_device rw`, covers every USB device node, not only the cooler's | `71-kraken-lcd.rules` gives only the cooler's usbfs node to group `kraken-lcd`, mode 0660; other USB nodes keep root ownership and their distro modes. The writer opens only the bus and device number it resolves from the cooler's sysfs directory | **Accepted** |
@@ -267,8 +278,8 @@ anomalies. Nothing on the device needs cleaning up after uninstall.
 | RR-L1 | An RGB write path next to fan headers could be misused to change fan behaviour or persist settings | Colour-only crate (S15), two-opcode encoder with no save/commit, no i2c/hwmon/pwm, `ReadOnlyPaths=/sys`, one pinned node, restore without commit | **Closed** |
 | RR-L2 | Direct mode overrides the board's stored effect while llama-light runs | By design; nothing is saved, and the stored effect returns at the next power cycle | **Accepted** |
 | RR-M1 | llama-metrics is reachable from the LAN | Off by default; in-process allowlist plus `IPAddressAllow=`; pinned port; strict HTTP limits; no device, `/sys` or outbound access (S16). Opening the firewall is the operator's step | **Operator's choice** |
-| RR-C1 | llama-cast shows tty11 (possibly prompt and output text) to the LAN | Off by default; in-process allowlist plus `IPAddressAllow=`; pinned ports; strict HTTP; no outbound, `/sys` or device access beyond read-only `/dev/vcsa11`; one fixed `ffmpeg` spawn (S18). Narrow `allow`, or set `show_text = false` | **Accepted** |
-| RR-M2 | Scrapers learn model names, tuning tokens and activity patterns | Numbers and allowlisted names only, never prompt or output text (the snapshot has none). Restrict `allow` to the Prometheus host if that matters | **Accepted** |
+| RR-C1 | llama-cast shows tty11 (possibly prompt and output text) to the LAN | Off by default. The shipped `allow` is loopback; add the TV's `/32`. While `[tty] show_text` is true (the watch default, or an explicit true), or when watch.toml is missing, unreadable, or unparseable, `check` and `run` refuse unless `stream_text = true`. watch.toml is opened with `O_NOFOLLOW`. One source address holds one stream by default, and a client that stops reading is dropped. In-process allowlist plus `IPAddressAllow=`; pinned ports; strict HTTP; no outbound, `/sys` or device access beyond read-only `/dev/vcsa11`; one fixed `ffmpeg` spawn (S18) | **Accepted** |
+| RR-M2 | Scrapers learn model names, tuning tokens and activity patterns | Numbers and allowlisted names only, never prompt or output text (the snapshot has none). The shipped `allow` is loopback; add the Prometheus host's `/32` and keep `IPAddressAllow=` in step (`llama-metrics check` warns when they differ, after canonicalising a bare address, a CIDR, and the loopback name; a drop-in that names a regular file is included) | **Accepted** |
 
 ## If you are changing the code
 

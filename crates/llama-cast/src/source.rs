@@ -1,6 +1,7 @@
 //! Every file llama-cast reads besides its config: the tty11 screen, the
-//! grid file (grid mode only), the console font, and the machine id (hashed
-//! into the UDN). Each is opened read-only, `O_NOFOLLOW | O_NOCTTY |
+//! grid file (grid mode only), the console font, the machine id (hashed
+//! into the UDN), and llama-watch's config (whether tty11 is showing
+//! prompt text). Each is opened read-only, `O_NOFOLLOW | O_NOCTTY |
 //! O_CLOEXEC`, and read with a size cap. The grid is also opened
 //! non-blocking and kept only when `fstat` on that descriptor says it is a
 //! regular file, so a FIFO there cannot stall the stream. vcsa is a
@@ -19,7 +20,7 @@ use llama_core::gridfile;
 use llama_core::palette::Palette;
 use rustix::fs::{FileType, Mode, OFlags};
 
-use crate::config::Font;
+use crate::config::{Font, MAX_CONFIG_BYTES};
 use crate::font::{MAX_FONT_BYTES, Psf2};
 use crate::grid::{self, GridRead, Hold};
 use crate::render::{self, MAX_VCSA_BYTES, Screen};
@@ -33,6 +34,29 @@ pub const MACHINE_ID_PATH: &str = "/etc/machine-id";
 pub const FONT_DIR: &str = "/usr/local/share/llama-bored";
 /// `/etc/machine-id` is 33 bytes; anything past this is refused.
 pub const MAX_MACHINE_ID_BYTES: usize = 64;
+
+/// llama-watch's config. The path is chosen by the caller (`WATCH_CONFIG_PATH`
+/// in config). `O_NOFOLLOW` makes a link an error, so the bytes are the file
+/// that was named. A non-regular file is an error. Longer than
+/// [`MAX_CONFIG_BYTES`] is an error.
+pub fn read_watch_config(path: &Path) -> io::Result<String> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = rustix::fs::fstat(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let cap = usize::try_from(MAX_CONFIG_BYTES).unwrap_or(usize::MAX);
+    let bytes = read_limited(File::from(fd), path, cap)?;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "watch config is not utf-8"))
+}
 
 /// Read at most `cap` bytes of `path`; a longer file is an error.
 pub fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {

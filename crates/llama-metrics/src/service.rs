@@ -1,7 +1,7 @@
 //! CLI and the production wiring: bind, notify systemd, serve.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -159,6 +159,16 @@ pub fn execute(command: &Command) -> i32 {
         config.stale_after.as_secs()
     );
     if !run {
+        // Check only. `run` continues below and does not read the unit.
+        if let Some(warning) = crate::config::unit_allow_warning(
+            &config.allow,
+            &crate::config::load_unit_allow(
+                Path::new(crate::config::METRICS_UNIT_PATH),
+                Path::new(crate::config::METRICS_DROPIN_DIR),
+            ),
+        ) {
+            println!("{warning}");
+        }
         println!("config ok: {summary}");
         return 0;
     }

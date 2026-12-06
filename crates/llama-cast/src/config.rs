@@ -2,7 +2,9 @@
 //! server, and how the stream is encoded. The screen (`/dev/vcsa11`), the
 //! machine id and the font directory are compile-time constants in
 //! `source.rs`. The grid path defaults here and is opened only in grid
-//! mode. The config file itself is the CLI argument.
+//! mode. The config file itself is the CLI argument. `check` and `run`
+//! also read llama-watch's config, read-only and size-capped, to see
+//! whether tty11 is showing prompt and output text.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -41,6 +43,14 @@ pub const MAX_FPS: u32 = 5;
 /// Default and bounds of `max_clients`.
 pub const DEFAULT_MAX_CLIENTS: u32 = 2;
 pub const MAX_CLIENTS: u32 = 4;
+/// Streams from one source address. `1` so one peer cannot fill every slot.
+pub const DEFAULT_MAX_CLIENTS_PER_IP: u32 = 1;
+/// Seconds a stream may go without the client accepting a write.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_S: u32 = 15;
+pub const MIN_STREAM_IDLE_TIMEOUT_S: u32 = 5;
+pub const MAX_STREAM_IDLE_TIMEOUT_S: u32 = 300;
+/// llama-watch's config. Read only to see whether tty11 is showing text.
+pub const WATCH_CONFIG_PATH: &str = "/etc/llama-bored/watch.toml";
 /// Default and bounds of `bitrate_kbps` (0 turns the floor off).
 pub const DEFAULT_BITRATE_KBPS: u32 = 4000;
 pub const MIN_BITRATE_KBPS: u32 = 500;
@@ -175,6 +185,10 @@ pub enum ConfigError {
     Fps,
     #[error("max_clients must be 1..=4")]
     MaxClients,
+    #[error("max_clients_per_ip must be 1..=max_clients")]
+    MaxClientsPerIp,
+    #[error("stream_idle_timeout_s must be 5..=300")]
+    StreamIdleTimeout,
     #[error("bitrate_kbps must be 0 (off) or 500..=20000")]
     Bitrate,
     #[error("keyframe_s must be 1..=10")]
@@ -207,6 +221,13 @@ struct Raw {
     fps: u32,
     #[serde(default = "default_max_clients")]
     max_clients: u32,
+    #[serde(default = "default_max_clients_per_ip")]
+    max_clients_per_ip: u32,
+    #[serde(default = "default_stream_idle_timeout_s")]
+    stream_idle_timeout_s: u32,
+    /// Cast the IN/OUT panels. Off unless the operator opts in.
+    #[serde(default)]
+    stream_text: bool,
     #[serde(default = "default_bitrate")]
     bitrate_kbps: u32,
     #[serde(default = "default_keyframe")]
@@ -244,6 +265,14 @@ fn default_fps() -> u32 {
 
 fn default_max_clients() -> u32 {
     DEFAULT_MAX_CLIENTS
+}
+
+fn default_max_clients_per_ip() -> u32 {
+    DEFAULT_MAX_CLIENTS_PER_IP
+}
+
+fn default_stream_idle_timeout_s() -> u32 {
+    DEFAULT_STREAM_IDLE_TIMEOUT_S
 }
 
 fn default_bitrate() -> u32 {
@@ -288,6 +317,12 @@ pub struct Config {
     pub fps: u32,
     /// Streams served at once; more are answered 503.
     pub max_clients: u32,
+    /// Streams from one source address; more from that address are 503.
+    pub max_clients_per_ip: u32,
+    /// Seconds without a successful stream write before the client is dropped.
+    pub stream_idle_timeout_s: u32,
+    /// When true, cast prompt and output text even if watch.toml shows it.
+    pub stream_text: bool,
     /// Constant bitrate, kbit/s (0: quality-based, no floor).
     pub bitrate_kbps: u32,
     /// Keyframe interval, seconds.
@@ -346,6 +381,14 @@ impl Config {
         if raw.max_clients == 0 || raw.max_clients > MAX_CLIENTS {
             return Err(ConfigError::MaxClients);
         }
+        if raw.max_clients_per_ip == 0 || raw.max_clients_per_ip > raw.max_clients {
+            return Err(ConfigError::MaxClientsPerIp);
+        }
+        if !(MIN_STREAM_IDLE_TIMEOUT_S..=MAX_STREAM_IDLE_TIMEOUT_S)
+            .contains(&raw.stream_idle_timeout_s)
+        {
+            return Err(ConfigError::StreamIdleTimeout);
+        }
         if raw.bitrate_kbps != 0
             && !(MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(&raw.bitrate_kbps)
         {
@@ -386,6 +429,9 @@ impl Config {
             title: raw.title,
             fps: raw.fps,
             max_clients: raw.max_clients,
+            max_clients_per_ip: raw.max_clients_per_ip,
+            stream_idle_timeout_s: raw.stream_idle_timeout_s,
+            stream_text: raw.stream_text,
             bitrate_kbps: raw.bitrate_kbps,
             keyframe_s: raw.keyframe_s,
             preroll_s: raw.preroll_s,
@@ -524,6 +570,76 @@ fn interface_addr(text: Option<&str>, listen: Ipv4Addr) -> Result<Ipv4Addr, Conf
         return Err(ConfigError::InterfaceAddrMismatch(addr, listen));
     }
     Ok(addr)
+}
+
+/// Whether `[tty] show_text` is on in a watch.toml.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchTextState {
+    /// The file sets `show_text = false`.
+    Off,
+    /// The file sets `show_text = true`, or omits it (llama-watch's default).
+    On,
+    /// Missing, unreadable, or not a watch.toml this check can trust.
+    Unknown(String),
+}
+
+/// What `check` and `run` should do with [`WatchTextState`] and `stream_text`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StreamTextGate {
+    /// Proceed.
+    Allow,
+    /// Refuse with this error. `check` and `run` exit 2.
+    Deny(String),
+}
+
+/// Read `path` with [`crate::source::read_watch_config`]: `O_NOFOLLOW`, a
+/// regular file, at most [`MAX_CONFIG_BYTES`], then the text. Extra keys are
+/// ignored. A missing `[tty]` or `show_text` is [`WatchTextState::On`].
+#[must_use]
+pub fn inspect_watch_show_text(path: &Path) -> WatchTextState {
+    let text = match crate::source::read_watch_config(path) {
+        Ok(text) => text,
+        Err(err) => return WatchTextState::Unknown(err.to_string()),
+    };
+    let value: toml::Value = match toml::from_str(&text) {
+        Ok(value) => value,
+        Err(err) => return WatchTextState::Unknown(err.to_string()),
+    };
+    let Some(root) = value.as_table() else {
+        return WatchTextState::Unknown("config is not a table".to_owned());
+    };
+    let Some(tty) = root.get("tty") else {
+        return WatchTextState::On;
+    };
+    let Some(tty) = tty.as_table() else {
+        return WatchTextState::Unknown("[tty] is not a table".to_owned());
+    };
+    match tty.get("show_text") {
+        None => WatchTextState::On,
+        Some(toml::Value::Boolean(false)) => WatchTextState::Off,
+        Some(toml::Value::Boolean(true)) => WatchTextState::On,
+        Some(_) => WatchTextState::Unknown("show_text is not a boolean".to_owned()),
+    }
+}
+
+/// `stream_text` opts in to casting prompt and output text. Otherwise only
+/// positive proof of `[tty] show_text = false` is allowed. An explicit
+/// `show_text = true` (or the watch default) is refused. A missing,
+/// unreadable, or unparseable watch.toml is refused the same way.
+#[must_use]
+pub fn gate_stream_text(state: &WatchTextState, stream_text: bool) -> StreamTextGate {
+    if stream_text {
+        return StreamTextGate::Allow;
+    }
+    match state {
+        WatchTextState::Off => StreamTextGate::Allow,
+        WatchTextState::On => StreamTextGate::Deny(format!(
+            "watch.toml has [tty] show_text enabled (default true; prompt and output text appear on tty11); set [tty] show_text = false in {WATCH_CONFIG_PATH} or stream_text = true in cast.toml"
+        )),
+        WatchTextState::Unknown(reason) => StreamTextGate::Deny(format!(
+            "cannot confirm [tty] show_text = false in {WATCH_CONFIG_PATH} ({reason}); install watch.toml with show_text = false, or explicitly opt in with stream_text = true in cast.toml"
+        )),
+    }
 }
 
 /// Absolute, every segment non-empty and neither `.` nor `..`, no control

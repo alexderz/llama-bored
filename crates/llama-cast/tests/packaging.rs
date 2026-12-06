@@ -145,14 +145,25 @@ fn unit_is_sandboxed_and_reads_only_vcsa11() {
 fn example_config_says_it_is_lan_exposed() {
     let text = example_text();
     assert!(text.contains("LAN-exposed by design"));
-    assert!(text.contains("no prompt or output text"));
+    assert!(text.contains("prompt and output text"));
+    assert!(text.contains("show_text = false"));
+    assert!(text.contains("allow = [\"127.0.0.1/32\"]"));
+    assert!(text.contains("# max_clients_per_ip = 1"));
+    assert!(text.contains("# stream_idle_timeout_s = 15"));
+    assert!(text.contains("# stream_text = false"));
+    assert!(!text.contains("no prompt or output text"));
     assert!(text.contains("IPAddressAllow="));
     assert!(text.contains("CHANGE THIS"));
     let cfg = example();
+    assert_eq!(cfg.allow.nets().len(), 1);
+    assert_eq!(cfg.allow.nets()[0].to_string(), "127.0.0.1/32");
     assert_eq!(cfg.name, "llama-bored ({host})");
     assert_eq!(cfg.title, "tty11 on {host}");
     assert_eq!(cfg.fps, 2);
     assert_eq!(cfg.max_clients, 2);
+    assert_eq!(cfg.max_clients_per_ip, 1);
+    assert_eq!(cfg.stream_idle_timeout_s, 15);
+    assert!(!cfg.stream_text);
     assert_eq!(cfg.bitrate_kbps, 4000);
     assert_eq!(cfg.keyframe_s, 1);
     assert_eq!(cfg.preroll_s, 3);

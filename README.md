@@ -898,14 +898,38 @@ As your normal user; `sudo` only where shown.
 
 ```sh
 git clone https://github.com/alexderz/llama-bored && cd llama-bored
-git switch main
+git fetch origin && git switch --detach origin/main
 scripts/check.sh                  # fmt, clippy, tests, deny, audit, safety fences, release build
 scripts/cooling-snapshot.sh | tee ~/cooling-before.txt
-sudo scripts/install.sh           # add --enable-light to enable RGB for boot; save the rollback text
+sudo install -d -o root -g root -m 0755 /usr/local/src
+sudo cp -a --no-preserve=ownership "$PWD" /usr/local/src/llama-bored
+sudo chmod -R go-w /usr/local/src/llama-bored
+sudo setfacl -R -b /usr/local/src/llama-bored
+sudo /usr/local/src/llama-bored/scripts/install.sh   # add --enable-light to enable RGB for boot; save the rollback text
 ```
 
 `install.sh` installs only a build that `check.sh` produced from a **clean
-tree whose HEAD is on `main`**, with matching binary hashes. It creates the
+tree whose HEAD is an ancestor of the published `origin/main` tip**. That
+tip is read with `ls-remote` and must equal `refs/remotes/origin/main`.
+When `/etc/llama-bored/allowed_signers` exists, the tip's SSH commit
+signature must verify; a symlink there is refused, and the file and its
+parent must be root-owned and not group- or world-writable. Run it from the
+root-owned copy above, not from the user clone. That copy, its ancestors,
+the `target/` directory, `target/check-provenance.txt`, and the files
+inside `scripts/`, `packaging/`, `target/release/`, and `.git/` must be
+root-owned, not symlinks, and not group- or world-writable. `.git` must
+be a real directory. A named-user or named-group POSIX write ACL is
+refused. On a root-owned sticky `TMPDIR` leaf, mirrored `group::` and
+`other::` lines are allowed. `TMPDIR` (or `/tmp`) must be root-owned; the
+leaf may be group-writable only with the sticky bit.
+Binary hashes must match. A local `refs/heads/main` by itself is not the
+anchor. The review ignores the installing user's gitconfig and refuses
+`refs/replace`, a gitfile, `commondir`, grafts, alternates,
+`.git/config.worktree`, `[include]` or `[includeIf]`, or a repo
+`sshCommand`, `insteadOf`, `worktree`, or `worktreeConfig`.
+This does not protect
+against a fully compromised root, or a compromised origin that holds a
+trusted signing key. Root never runs git or cargo. It creates the
 users and udev rules, creates `/var/lib/kraken-lcd`, enables `llama-watch`,
 and **never starts kraken-lcd**. llama-light is enabled only with
 `--enable-light`; llama-metrics is never enabled. A file it replaces with different content is kept as
@@ -1066,12 +1090,14 @@ The example file has complete examples for both, and a full keyboard layout
 | Key | Meaning |
 |---|---|
 | `listen` | Required. `"0.0.0.0:19477"`; `"[::]:19477"` for dual-stack |
-| `allow` | Required. CIDR allowlist, checked before a byte is read. Ships as `["192.168.0.0/16", "127.0.0.1/32"]`: **narrow it to your LAN** |
+| `allow` | Required. CIDR allowlist, checked before a byte is read. Ships as `["127.0.0.1/32"]`. Add the Prometheus host's `/32`, for example `["192.168.1.20/32", "127.0.0.1/32"]` |
 | `max_conns`, `stale_after_s` | Concurrent connections (16); snapshot age that counts as stale (5 s) |
 
-Keep `allow` equal to `IPAddressAllow=` in `llama-metrics.service`, and the
-port equal to `SocketBindAllow=`; the unit is the kernel's copy of the rule.
-Use a drop-in (`IPAddressAllow=` on its own line first resets the list).
+Keep `allow` equal to `IPAddressAllow=` in `llama-metrics.service` (the
+shipped unit is `127.0.0.1/32`), and the port equal to `SocketBindAllow=`.
+The unit is the kernel's copy of the rule. `llama-metrics check` warns when
+the unit and its drop-ins disagree with `allow`. `run` does not read the
+unit. Use a drop-in (`IPAddressAllow=` on its own line first resets the list).
 Enable it and open the port yourself:
 
 ```sh
@@ -1559,7 +1585,10 @@ your LAN. Tested with Roku Media Player on TCL Roku TVs. It announces a
 media server over SSDP and streams 1920x1080 H.264 in MPEG-TS at 2 frames
 per second. `source` is `tty` (tty11, the default) or `grid` (the grid
 file, each cell in its own RGB). Each viewer gets its own `ffmpeg`, two at
-a time by default. ffmpeg is a program you install; llama-bored does not
+a time by default. One source address holds one of those streams
+(`max_clients_per_ip`, default 1). A viewer that stops reading is dropped
+after `stream_idle_timeout_s` seconds (default 15) and its encoder is
+killed. ffmpeg is a program you install; llama-bored does not
 bundle it ([THIRD-PARTY.md](THIRD-PARTY.md)).
 
 `encoder` defaults to `auto`. At start llama-cast runs that ffmpeg once
@@ -1586,6 +1615,9 @@ B-frames, no lookahead). The defaults below are in `cast.toml`:
 | `source` | `tty` | `tty` reads `/dev/vcsa11`. `grid` reads the grid file and paints each cell's own RGB. |
 | `grid` | `/run/llama-watch-grid/grid` | Absolute path of that file. Opened only when `source` is `grid`. |
 | `font` | `12x24` | `12x24`, `12x22`, `10x18` or `9x18`. In tty mode it must match `[tty] font` (`9x18` is not a tty11 font). Omit it in grid mode and the cast picks the largest shipped font whose cells fit in 1920x1080, or the smallest, cropped from the top-left, when none fits. A 213x60 grid at 9x18 is 1917x1080. A set value is used as written. |
+| `max_clients_per_ip` | `1` | Streams from one source address, `1..=max_clients`. A further stream from that address is `503` and does not start `ffmpeg`. |
+| `stream_idle_timeout_s` | `15` | Seconds without a successful stream write before the viewer is dropped and its encoder is killed. `5..=300`. |
+| `stream_text` | `false` | When false, `check` and `run` refuse while `[tty] show_text` is true (the watch default, so tty11 and the grid include prompt and output text). Set `[tty] show_text = false` in watch.toml, or set this to `true` to cast that text on purpose. A missing, unreadable, or unparseable watch.toml is refused the same way. |
 
 Each viewer uses `bitrate_kbps` of LAN bandwidth. If the TV still waits,
 raise `preroll_s` or `bitrate_kbps`.
@@ -1604,13 +1636,20 @@ any other non-regular file at the grid path is unreadable and does not stall
 the stream. Before any good frame the picture is black with that notice
 centred. `palette` is ignored in grid mode.
 
-It is LAN-exposed by design: any host in `allow` can watch whatever the
-picture shows. In tty mode it reads tty11's screen read-only. In grid mode
-it reads the grid file. It writes no file, and connects to nothing. The
+The shipped `allow` is loopback (`127.0.0.1/32`). Add the TV's `/32`, for
+example `["192.168.1.40/32", "127.0.0.1/32"]`. Any host in `allow` can watch
+whatever the picture shows. tty11 and the grid file include the IN/OUT
+prompt and completion panels whenever `[tty] show_text = true` in
+watch.toml (the default), so an allowed peer can read prompt and output
+text unless that key is false. `check` and `run` refuse in that case,
+and when watch.toml is missing, unreadable, or unparseable, unless
+`stream_text = true`. In tty mode it reads tty11's screen read-only.
+In grid mode it reads the grid file. It also reads watch.toml, read-only,
+to see whether text is on. It writes no file, and connects to nothing. The
 installer installs it but never enables it.
 
 1. Edit `/etc/llama-bored/cast.toml`: set `listen` and `interface_addr` to
-   this host's LAN address and narrow `allow` to your LAN or to the TVs. For
+   this host's LAN address and add the TV's `/32` to `allow`. For
    tty mode, set `font` and `palette` to the same values as `[tty] font` and
    `[tty] palette` in `watch.toml`. For the grid, set `source = "grid"`
    and leave `font` unset unless you want one size.
@@ -1653,7 +1692,7 @@ when it stops, so a TV drops an old entry sooner.
 |---|---|
 | "no NZXT Kraken Z LCD (1e71:3008) found" | `lsusb -d 1e71:`. Other NZXT models are not supported |
 | kraken-lcd exits: no `z53` hwmon | The `nzxt-kraken3` driver is not bound: `cat /sys/class/hwmon/*/name` |
-| `install.sh` refuses the tree | Commit or stash, `git switch main`, re-run `scripts/check.sh`, install without editing |
+| `install.sh` refuses the tree | Commit or stash, publish on `origin/main`, `git fetch origin`, re-run `scripts/check.sh`, and install from a root-owned tree that is not group- or world-writable |
 | `install.sh`: "a previous install failed" | Run the rollback in `ROLLBACK_PENDING`, then retry |
 | LCD says **no data** | llama-watch is stopped or failing: `journalctl -u llama-watch` |
 | LCD says **AI down** | llama-swap is not answering at `[llama] url` |
@@ -1666,7 +1705,9 @@ when it stops, so a TV drops an old entry sooner.
 | RGB does nothing | `lsusb -d 0b05:18f3`, `ls -l /dev/llama-light/aura`, `journalctl -u llama-light` (`aura absent (...)` names why), `/usr/local/libexec/llama-bored/llama-light check --config /etc/llama-bored/light.toml`. Only one RGB tool (OpenRGB, vendor tools) at a time |
 | Keyboard stays on its own lighting | `lsusb -d 1b1c:1b48`, `ls -l /dev/llama-light/keyboard`, `[keyboard] enabled = true`. Only one RGB tool (ckb-next, OpenRGB) at a time. Plugged in after llama-light started: it restarts itself to pick it up |
 | All fans show one colour with `aura.chain[N]` | The fans are on a splitter. Use `fans = "mirrored"` or daisy-chain them |
-| Prometheus gets no answer | `allow`, `IPAddressAllow=`, and the firewall; `llamabored_exporter_rejected_connections_total` counts refusals |
+| Prometheus gets no answer | `allow`, `IPAddressAllow=` (and `llama-metrics check`'s warning when they differ), and the firewall; `llamabored_exporter_rejected_connections_total` counts refusals |
+| llama-cast refuses while `show_text` is true | tty11 is showing prompt and output text. Set `[tty] show_text = false`, or set `stream_text = true` in `cast.toml` |
+| llama-cast cannot confirm `show_text = false` | watch.toml is missing, unreadable, or unparseable. Install it with `[tty] show_text = false`, or set `stream_text = true` in `cast.toml` |
 | `llamabored_snapshot_stale` is 1 | llama-watch is down or behind |
 | `llama-view`: permission denied | Join `llama-view`, then log in again |
 | LCD stays on stock | Another tool (CoolerControl, liquidctl scripts) may drive the LCD. Run one |

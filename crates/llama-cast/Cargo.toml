@@ -23,6 +23,10 @@ toml = { workspace = true }
 
 [dev-dependencies]
 png = { workspace = true }
+# Integration tests are a separate crate, so they cannot call rustix through
+# [dependencies]. The idle-timeout test sets the client receive buffer here.
+# S18 pins [dependencies] only; this line does not add a crate name.
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true
