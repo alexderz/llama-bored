@@ -243,8 +243,8 @@ pub fn execute(command: &Command) -> i32 {
     }
 }
 
-/// Refuse while tty11 is showing prompt text, unless `stream_text` is set.
-/// A missing or unreadable watch.toml warns and continues.
+/// Refuse unless tty11 is proven not to show prompt text, or `stream_text`
+/// is set. A missing, unreadable, or unparseable watch.toml is a refusal.
 fn enforce_stream_text(config: &Config) -> Result<(), i32> {
     let state = inspect_watch_show_text(Path::new(WATCH_CONFIG_PATH));
     match gate_stream_text(&state, config.stream_text) {

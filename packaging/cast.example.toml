@@ -64,8 +64,9 @@ max_clients = 2
 # stream_idle_timeout_s = 15
 
 # Cast prompt and output text. false (the default) refuses to run while
-# watch.toml has [tty] show_text = true, and warns when that file is
-# missing or unreadable. Set true only to cast the IN/OUT panels on purpose.
+# watch.toml has [tty] show_text = true, and refuses when that file is
+# missing, unreadable, or unparseable. Set true only to cast the IN/OUT
+# panels on purpose.
 # stream_text = false
 
 # Constant video bitrate in kbit/s, 500..=20000, or 0 for none. A still

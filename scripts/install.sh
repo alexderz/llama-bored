@@ -605,17 +605,39 @@ hidraw_mode_group() {
   stat -c '%a %G' -- "$node"
 }
 
+# 0: a named user ACL entry is present. 1: getfacl succeeded and none is
+# present. 2: getfacl is missing or failed (not "no user ACL").
 hidraw_has_user_acl() {
   local node=$1 text
   if [[ -n "${INSTALL_FAKE_GETFACL+x}" ]]; then
     text="$INSTALL_FAKE_GETFACL"
   else
+    if ! command -v getfacl >/dev/null 2>&1; then
+      echo "install.sh: getfacl is not available; cannot verify POSIX ACLs" >&2
+      return 2
+    fi
     if ! text="$(getfacl --absolute-names -- "$node")"; then
       echo "install.sh: getfacl failed for $node" >&2
-      return 1
+      return 2
     fi
   fi
-  grep -E -q '(^|:)user:[^:]+:' <<<"$text"
+  if grep -E -q '(^|:)user:[^:]+:' <<<"$text"; then
+    return 0
+  fi
+  return 1
+}
+
+# Exit 2 refuses. Exit 0 is a named user ACL after setfacl -b. Exit 1 is clean.
+refuse_hidraw_user_acl() {
+  local node=$1 hidraw_acl_status=0
+  hidraw_has_user_acl "$node" || hidraw_acl_status=$?
+  if [[ "$hidraw_acl_status" -eq 2 ]]; then
+    echo "install.sh: cannot verify POSIX ACL on $node" >&2
+    fail_install || return 1
+  elif [[ "$hidraw_acl_status" -ne 1 ]]; then
+    echo "install.sh: $node still has a named user ACL after setfacl -b" >&2
+    fail_install || return 1
+  fi
 }
 
 # SAFETY.md RR7: where the udev symlink from 93-kraken-lcd-hidraw.rules points.
@@ -2042,10 +2064,7 @@ apply_from_staging() {
       echo "install.sh: $node is '$mode_group', expected '660 kraken-lcd'" >&2
       fail_install || return 1
     fi
-    if hidraw_has_user_acl "$node"; then
-      echo "install.sh: $node still has a named user ACL after setfacl -b" >&2
-      fail_install || return 1
-    fi
+    refuse_hidraw_user_acl "$node" || return 1
     # The writer unit's only hidraw DeviceAllow= is this symlink (SAFETY.md RR7).
     pin="$(hidraw_pin_target)"
     if [[ "$pin" != "$node" ]]; then
@@ -2069,10 +2088,7 @@ apply_from_staging() {
       echo "install.sh: Aura node $aura_node is '$aura_mode', expected '660 llama-light'" >&2
       fail_install || return 1
     fi
-    if hidraw_has_user_acl "$aura_node"; then
-      echo "install.sh: $aura_node still has a named user ACL after setfacl -b" >&2
-      fail_install || return 1
-    fi
+    refuse_hidraw_user_acl "$aura_node" || return 1
     aura_pin="$(aura_pin_target)"
     if [[ "$aura_pin" != "$aura_node" ]]; then
       echo "install.sh: /dev/llama-light/aura resolves to '${aura_pin:-nothing}', expected $aura_node" >&2
@@ -2097,10 +2113,7 @@ apply_from_staging() {
       echo "install.sh: keyboard lighting node $kbd_node is '$kbd_mode', expected '660 llama-light'" >&2
       fail_install || return 1
     fi
-    if hidraw_has_user_acl "$kbd_node"; then
-      echo "install.sh: $kbd_node still has a named user ACL after setfacl -b" >&2
-      fail_install || return 1
-    fi
+    refuse_hidraw_user_acl "$kbd_node" || return 1
     kbd_pin="$(keyboard_pin_target)"
     if [[ "$kbd_pin" != "$kbd_node" ]]; then
       echo "install.sh: /dev/llama-light/keyboard resolves to '${kbd_pin:-nothing}', expected $kbd_node" >&2
@@ -2360,10 +2373,10 @@ refuse_uncontrolled_tree() {
   return 1
 }
 
-# INSTALL_FAKE_TREE_GETFACL, self-test only: getfacl --omit-header --numeric
-# text applied to every path, including when INSTALL_FAKE_TREE_STAT is set.
-# install_real unsets both. When only the stat hook is set, ACL text is
-# empty, because those paths are not on disk.
+# INSTALL_FAKE_TREE_GETFACL, self-test only: getfacl --absolute-names
+# --omit-header --numeric text applied to every path. install_real unsets
+# it. The stat hook does not skip this check. A missing or failing getfacl
+# is a refusal: empty output is not proof that no extra write entry exists.
 # Returns 0 when a line grants write to someone other than the owning root
 # user (named user, named group, or other, including default: entries).
 # allow_mode_mirror is 1 only for a verified root-owned sticky leaf. There,
@@ -2408,13 +2421,14 @@ tree_acl_text() {
     printf '%s\n' "$INSTALL_FAKE_TREE_GETFACL"
     return 0
   fi
-  if [[ -v INSTALL_FAKE_TREE_STAT ]]; then
-    return 0
-  fi
   if ! command -v getfacl >/dev/null 2>&1; then
-    return 0
+    echo "getfacl is not available; cannot verify POSIX ACLs" >&2
+    return 1
   fi
-  getfacl --omit-header --numeric -- "$path"
+  if ! getfacl --absolute-names --omit-header --numeric -- "$path"; then
+    echo "getfacl failed for $path" >&2
+    return 1
+  fi
 }
 
 # sticky_ok is 1 only for the TMPDIR leaf. need_dir is 1 for TMPDIR and
@@ -2472,7 +2486,7 @@ check_controlled_path() {
 # not be group- or world-writable. The leaf may be, when the sticky bit is
 # set (the way /tmp and /var/tmp are). An unset TMPDIR checks /tmp.
 verify_install_tmpdir() {
-  local dir="${TMPDIR:-/tmp}" path leaf=1
+  local dir="${TMPDIR:-/tmp}" path leaf=1 next
   if [[ "$dir" != /* ]]; then
     refuse_uncontrolled_tree "$dir" "TMPDIR is not an absolute path" || return 1
     return 1
@@ -2489,7 +2503,11 @@ verify_install_tmpdir() {
     fi
     leaf=0
     [[ "$path" == "/" ]] && break
-    path="$(dirname -- "$path")"
+    if ! next="$(dirname -- "$path")" || [[ -z "$next" || "$next" == "$path" ]]; then
+      refuse_uncontrolled_tree "$path" "cannot resolve its parent" || return 1
+      return 1
+    fi
+    path="$next"
   done
 }
 
@@ -2502,9 +2520,13 @@ verify_install_tmpdir() {
 # directory. A user-owned file inside a root-owned directory is still a
 # file the user can replace.
 verify_root_controlled_tree() {
-  local repo=$1 path rest line
+  local repo=$1 path rest line next
   local -a paths=()
   local -A seen=()
+  # TMPDIR first: append_real_tree calls mktemp and writes through the
+  # list file, so an unverified TMPDIR must be refused before this
+  # function creates anything at all.
+  verify_install_tmpdir || return 1
   add_controlled_path() {
     local p=$1
     [[ -n "$p" ]] || return 0
@@ -2513,14 +2535,30 @@ verify_root_controlled_tree() {
     paths+=("$p")
   }
   append_real_tree() {
-    local root=$1 found
+    local root=$1 found list
     [[ -v INSTALL_FAKE_TREE_STAT ]] && return 0
     if [[ -L "$root" || ! -d "$root" ]]; then
       return 0
     fi
+    # A missing or failing find used to look like an empty tree: the
+    # process substitution swallowed the status and the loop ran 0 times.
+    if ! command -v find >/dev/null 2>&1; then
+      refuse_uncontrolled_tree "$root" "cannot enumerate it (find is not available)" || return 1
+      return 1
+    fi
+    list="$(mktemp)" || {
+      refuse_uncontrolled_tree "$root" "cannot enumerate it (mktemp failed)" || return 1
+      return 1
+    }
+    if ! find -P "$root" -mindepth 1 -print0 >"$list"; then
+      rm -f -- "$list"
+      refuse_uncontrolled_tree "$root" "cannot enumerate it (find failed)" || return 1
+      return 1
+    fi
     while IFS= read -r -d '' found; do
       add_controlled_path "$found"
-    done < <(find -P "$root" -mindepth 1 -print0)
+    done <"$list"
+    rm -f -- "$list"
   }
   append_hook_paths() {
     local hook_line hook_path
@@ -2544,13 +2582,19 @@ verify_root_controlled_tree() {
   add_controlled_path "$repo"
   rest="$repo"
   while [[ "$rest" != "/" ]]; do
-    rest="$(dirname -- "$rest")"
+    # A missing dirname must not spin: a failed command substitution is empty,
+    # and empty is not "/".
+    if ! next="$(dirname -- "$rest")" || [[ -z "$next" || "$next" == "$rest" ]]; then
+      refuse_uncontrolled_tree "$rest" "cannot resolve its parent" || return 1
+      return 1
+    fi
+    rest="$next"
     add_controlled_path "$rest"
   done
-  append_real_tree "$repo/scripts"
-  append_real_tree "$repo/packaging"
-  append_real_tree "$repo/target/release"
-  append_real_tree "$repo/.git"
+  append_real_tree "$repo/scripts" || return 1
+  append_real_tree "$repo/packaging" || return 1
+  append_real_tree "$repo/target/release" || return 1
+  append_real_tree "$repo/.git" || return 1
   append_hook_paths
   for path in "${paths[@]}"; do
     if [[ "$path" == "$repo/.git" ]]; then
@@ -2559,7 +2603,6 @@ verify_root_controlled_tree() {
       check_controlled_path "$path" 0 0 || return 1
     fi
   done
-  verify_install_tmpdir || return 1
 }
 
 install_real() {
@@ -2570,7 +2613,7 @@ install_real() {
   hash -r
   unset INSTALL_DRY INSTALL_ALLOW_UNPRIV_COPY INSTALL_FAKE_STAT INSTALL_FAKE_GETFACL INSTALL_FAKE_PIN INSTALL_LOG INSTALL_FAIL_AT INSTALL_FAIL_MARKER
   unset INSTALL_FAKE_AURA_PIN INSTALL_FAKE_AURA_STAT INSTALL_FAKE_KBD_PIN INSTALL_FAKE_KBD_STAT
-  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL STAGE_ALLOWED_SIGNERS STAGE_FAKE_SIGNERS_STAT
+  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL STAGE_ALLOWED_SIGNERS STAGE_FAKE_SIGNERS_STAT STAGE_FAKE_SIGNERS_GETFACL
   unset INSTALL_OWNER_MODE INSTALL_OWNER_PATH INSTALL_OWNER_HOME INSTALL_TAMPER_LIVE
   if [[ "$(id -u)" -ne 0 ]]; then
     echo "install.sh: must be run as root (with sudo)" >&2
@@ -3089,20 +3132,38 @@ parse_rollback_words() {
   done
 }
 
-# Every path argument must live under dest and must not contain a ".."
-# component (a prefix match alone would still allow dest/../elsewhere).
+# Every path argument must resolve strictly inside dest. A lexical prefix
+# is not enough: dest/etc -> /outside/etc still matches the prefix, and a
+# ".." component can leave dest even when realpath folds it back. Every
+# existing parent below dest must be a real directory, not a symlink. The
+# final component may be a symlink only when its resolved target stays
+# inside dest (a rollback may restore a link the installer moved aside).
 rollback_path_in_dest() {
   local dest=$1 path=$2
-  local prefix="${dest%/}/" rest part
-  [[ "$path" == "$prefix"* ]] || return 1
+  local resolved_dest resolved_path resolved_dir prefix cur rest part
   [[ "$path" != *$'\n'* ]] || return 1
-  rest="$path"
-  while [[ "$rest" == */* ]]; do
+  [[ "$path" == "${dest%/}/"* ]] || return 1
+  cur="${dest%/}"
+  rest="${path#"${cur}/"}"
+  while [[ -n "$rest" ]]; do
     part="${rest%%/*}"
-    [[ "$part" == ".." ]] && return 1
-    rest="${rest#*/}"
+    [[ -n "$part" && "$part" != ".." ]] || return 1
+    cur="${cur}/${part}"
+    if [[ "$rest" == */* ]]; then
+      if [[ -L "$cur" ]]; then
+        return 1
+      fi
+      rest="${rest#*/}"
+    else
+      break
+    fi
   done
-  [[ "$rest" == ".." ]] && return 1
+  resolved_dest="$(realpath -m -- "$dest")" || return 1
+  resolved_path="$(realpath -m -- "$path")" || return 1
+  resolved_dir="$(realpath -m -- "$(dirname -- "$path")")" || return 1
+  prefix="${resolved_dest%/}/"
+  [[ "$resolved_path" == "$prefix"* ]] || return 1
+  [[ "$resolved_dir" == "$prefix"* || "$resolved_dir" == "${resolved_dest%/}" ]] || return 1
   return 0
 }
 
@@ -3230,7 +3291,7 @@ assert_no_shell_c() {
 # Injected shell syntax, a command that is not cp/mv/rm/rmdir, and a path
 # outside the destination are refused. A legitimate rm under dest still runs.
 assert_rollback_executor_refuses() {
-  local tmp=$1 dest="$1/rollback-guard" marker err status
+  local tmp=$1 dest="$1/rollback-guard" marker err status outside linkdest
   mkdir -p -- "$dest/etc/llama-bored" "$dest/var/lib" "$dest/usr"
   printf 'keep\n' >"$dest/etc/llama-bored/config.toml"
   marker="$tmp/rollback-injected"
@@ -3293,6 +3354,31 @@ assert_rollback_executor_refuses() {
     cat -- "$err" >&2
     exit 1
   fi
+  outside="$tmp/rollback-outside"
+  linkdest="$tmp/rollback-symlink"
+  mkdir -p -- "$outside/etc/llama-bored" "$linkdest"
+  printf 'outside-keep\n' >"$outside/etc/llama-bored/config.toml"
+  ln -s -- "$outside/etc" "$linkdest/etc"
+  set +e
+  (
+    execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/llama-bored/config.toml\n' "$linkdest"
+  ) >"$err" 2>&1
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    echo "install self-test: rollback executor followed a symlink out of dest" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  if ! grep -F -q "refusing rollback path" "$err"; then
+    echo "install self-test: symlink rollback path was not refused" >&2
+    cat -- "$err" >&2
+    exit 1
+  fi
+  if [[ "$(cat -- "$outside/etc/llama-bored/config.toml")" != "outside-keep" ]]; then
+    echo "install self-test: rollback symlink escape changed the outside file" >&2
+    exit 1
+  fi
   execute_printed_rollback $'install.sh: how to roll back to the previous INSTALLED_SHA (none):\n  rm -f -- /etc/llama-bored/config.toml\n' "$dest"
   if [[ -e "$dest/etc/llama-bored/config.toml" ]]; then
     echo "install self-test: allowed rm under dest did not run" >&2
@@ -3301,8 +3387,17 @@ assert_rollback_executor_refuses() {
 }
 
 assert_root_controlled_tree() {
-  local repo=$1 err status fake
+  local repo=$1 tmpdir=$2 err status fake
   fake="/usr/local/src/llama-bored-tree-test"
+  # The root install runs with the system TMPDIR, which is root-owned. The
+  # self-test process may inherit a user-owned TMPDIR, and the TMPDIR check
+  # now runs first, so pin the treewalk cases to /tmp and restore after.
+  local saved_tmpdir_set=0 saved_tmpdir
+  if [[ -v TMPDIR ]]; then
+    saved_tmpdir_set=1
+    saved_tmpdir="$TMPDIR"
+  fi
+  TMPDIR="/tmp"
   set +e
   err="$(verify_root_controlled_tree "$repo" 2>&1)"
   status=$?
@@ -3316,6 +3411,10 @@ assert_root_controlled_tree() {
     printf '%s\n' "$err" >&2
     exit 1
   fi
+
+  # Owning-user ACL only. Stat-hook failures must still be the uid, mode,
+  # or symlink check, not a missing getfacl on an unlisted path.
+  INSTALL_FAKE_TREE_GETFACL=$'user::rwx\ngroup::r-x\nother::r-x\n'
 
   INSTALL_FAKE_TREE_STAT="${fake}"$'\tfile\t1000\t0644'
   set +e
@@ -3487,13 +3586,9 @@ assert_root_controlled_tree() {
     printf '%s\n' "$err" >&2
     exit 1
   fi
-  unset INSTALL_FAKE_TREE_GETFACL
+  INSTALL_FAKE_TREE_GETFACL=$'user::rwx\ngroup::r-x\nother::r-x\n'
 
-  local saved_tmpdir_set=0 saved_tmpdir sticky
-  if [[ -v TMPDIR ]]; then
-    saved_tmpdir_set=1
-    saved_tmpdir="$TMPDIR"
-  fi
+  local sticky
   sticky="/var/tmp/llama-bored-sticky-tree"
   INSTALL_FAKE_TREE_STAT="${sticky}"$'\tdir\t1000\t0755'
   TMPDIR="$sticky"
@@ -3582,13 +3677,143 @@ assert_root_controlled_tree() {
     exit 1
   fi
   unset INSTALL_FAKE_TREE_GETFACL
+  # The find cases below need the real stat path and no tree hook. TMPDIR
+  # goes back to the root-owned system path the sticky cases replaced.
+  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL
+  TMPDIR="/tmp"
 
+  local saved_path tool_bin
+  saved_path="$PATH"
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  # dirname is required to walk ancestors before find is consulted. stat and
+  # getfacl are required by the TMPDIR check, which now runs before the walk.
+  # Hide find only; an empty PATH never reaches the find check.
+  ln -s "$(command -v dirname)" "$tool_bin/dirname"
+  ln -s "$(command -v stat)" "$tool_bin/stat"
+  ln -s "$(command -v getfacl)" "$tool_bin/getfacl"
+  PATH="$tool_bin"
+  hash -r
+  set +e
+  err="$(verify_root_controlled_tree "$repo" 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  if [[ "$status" -eq 0 || "$err" != *"cannot enumerate it (find is not available)"* ]]; then
+    echo "install self-test: missing find was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  printf '#!/bin/sh\nexit 1\n' >"$tool_bin/find"
+  chmod 755 "$tool_bin/find"
+  PATH="$tool_bin:/usr/bin:/bin"
+  hash -r
+  set +e
+  err="$(verify_root_controlled_tree "$repo" 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  if [[ "$status" -eq 0 || "$err" != *"cannot enumerate it (find failed)"* ]]; then
+    echo "install self-test: failing find was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+
+  INSTALL_FAKE_TREE_STAT="${repo}/scripts"$'\tdir\t0\t0755'
+  unset INSTALL_FAKE_TREE_GETFACL
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  PATH="$tool_bin"
+  hash -r
+  set +e
+  err="$(check_controlled_path "$repo/scripts" 0 0 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  if [[ "$status" -eq 0 || "$err" != *"getfacl is not available; cannot verify POSIX ACLs"* ]]; then
+    echo "install self-test: missing getfacl was accepted" >&2
+    printf '%s\n' "$err" >&2
+    unset INSTALL_FAKE_TREE_STAT
+    exit 1
+  fi
+
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  printf '#!/bin/sh\nexit 1\n' >"$tool_bin/getfacl"
+  chmod 755 "$tool_bin/getfacl"
+  PATH="$tool_bin:/usr/bin:/bin"
+  hash -r
+  set +e
+  err="$(check_controlled_path "$repo/scripts" 0 0 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL
+  if [[ "$status" -eq 0 || "$err" != *"getfacl failed for ${repo}/scripts"* ]]; then
+    echo "install self-test: failing getfacl was accepted" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
   if [[ "$saved_tmpdir_set" == 1 ]]; then
     TMPDIR="$saved_tmpdir"
   else
     unset TMPDIR
   fi
-  unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL
+}
+
+assert_hidraw_acl_fail_closed() {
+  local tmpdir=$1 saved_path tool_bin status err
+  saved_path="$PATH"
+  unset INSTALL_FAKE_GETFACL
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  PATH="$tool_bin"
+  hash -r
+  set +e
+  err="$(hidraw_has_user_acl /dev/hidraw0 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  if [[ "$status" -ne 2 || "$err" != *"getfacl is not available; cannot verify POSIX ACLs"* ]]; then
+    echo "install self-test: missing getfacl did not fail closed in hidraw_has_user_acl" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  tool_bin="$(mktemp -d "$tmpdir/tool-bin.XXXXXX")"
+  printf '#!/bin/sh\nexit 1\n' >"$tool_bin/getfacl"
+  chmod 755 "$tool_bin/getfacl"
+  PATH="$tool_bin:/usr/bin:/bin"
+  hash -r
+  set +e
+  err="$(hidraw_has_user_acl /dev/hidraw0 2>&1)"
+  status=$?
+  set -e
+  PATH="$saved_path"
+  hash -r
+  if [[ "$status" -ne 2 || "$err" != *"getfacl failed for /dev/hidraw0"* ]]; then
+    echo "install self-test: failing getfacl did not fail closed in hidraw_has_user_acl" >&2
+    printf '%s\n' "$err" >&2
+    exit 1
+  fi
+  INSTALL_FAKE_GETFACL=$'user:someone:rw-'
+  if ! hidraw_has_user_acl /dev/hidraw0; then
+    echo "install self-test: named user ACL was not detected" >&2
+    unset INSTALL_FAKE_GETFACL
+    exit 1
+  fi
+  INSTALL_FAKE_GETFACL=$'user::rw-\ngroup::rw-\nother::---\n'
+  set +e
+  hidraw_has_user_acl /dev/hidraw0
+  status=$?
+  set -e
+  unset INSTALL_FAKE_GETFACL
+  if [[ "$status" -ne 1 ]]; then
+    echo "install self-test: clean hidraw ACL was treated as a named user or a failure" >&2
+    exit 1
+  fi
 }
 
 # Only the self-test process that set the trap cleans up. $$ does not
@@ -3774,7 +3999,7 @@ self_test() {
     exit 1
   fi
   local tree_unset_at tree_verify_at signers_unset_at signers_owner_at
-  tree_unset_at="$(grep -n -F -m 1 'unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL STAGE_ALLOWED_SIGNERS STAGE_FAKE_SIGNERS_STAT' <<<"$body" | cut -d: -f1 || true)"
+  tree_unset_at="$(grep -n -F -m 1 'unset INSTALL_FAKE_TREE_STAT INSTALL_FAKE_TREE_GETFACL STAGE_ALLOWED_SIGNERS STAGE_FAKE_SIGNERS_STAT STAGE_FAKE_SIGNERS_GETFACL' <<<"$body" | cut -d: -f1 || true)"
   signers_unset_at="$tree_unset_at"
   tree_verify_at="$(grep -n -F -m 1 'verify_root_controlled_tree ' <<<"$body" | cut -d: -f1 || true)"
   signers_owner_at="$(grep -n -F -m 1 'STAGE_CHECK_SIGNERS_OWNER=1' <<<"$body" | cut -d: -f1 || true)"
@@ -3820,7 +4045,8 @@ self_test() {
   export INSTALL_LOG="$tmp/log"
   assert_no_shell_c
   assert_rollback_executor_refuses "$tmp"
-  assert_root_controlled_tree "$repo"
+  assert_root_controlled_tree "$repo" "$tmp"
+  assert_hidraw_acl_fail_closed "$tmp"
   export INSTALL_FAKE_STAT='660 kraken-lcd'
   export INSTALL_FAKE_GETFACL=$'# file: /dev/hidraw0\n# owner: root\n# group: kraken-lcd\nuser::rw-\ngroup::rw-\nother::---\n'
   export INSTALL_FAKE_PIN=/dev/hidraw0
@@ -5291,11 +5517,11 @@ self_test() {
   git -C "$anchor_repo" init -b work >/dev/null
   git -C "$anchor_repo" add -- .gitignore Cargo.lock rust-toolchain.toml packaging
   git -C "$anchor_repo" -c user.name='install self-test' -c user.email="$anchor_email" \
-    -c core.hooksPath="$(mktemp -d)" commit -m "base" >/dev/null
+    -c core.hooksPath="$tmp/git-hooks" commit -m "base" >/dev/null
   printf 'anchor-marker\n' >"$anchor_repo/ANCHOR_MARKER"
   git -C "$anchor_repo" add -- ANCHOR_MARKER
   git -C "$anchor_repo" -c user.name='install self-test' -c user.email="$anchor_email" \
-    -c core.hooksPath="$(mktemp -d)" commit -m "anchor-subject" >/dev/null
+    -c core.hooksPath="$tmp/git-hooks" commit -m "anchor-subject" >/dev/null
   git -C "$anchor_repo" branch main HEAD
   # Read-only origin tip. file:// stays on this machine; newer git refuses
   # that protocol unless the local repo allows it.
@@ -5389,7 +5615,7 @@ self_test() {
   fi
   git -C "$anchor_repo" -c user.name='install self-test' -c user.email="$sign_email" \
     -c gpg.format=ssh -c user.signingkey="$sign_key" \
-    -c core.hooksPath="$(mktemp -d)" \
+    -c core.hooksPath="$tmp/git-hooks" \
     commit --allow-empty -S -m "signed-tip" >/dev/null
   git -C "$anchor_repo" push origin HEAD:main >/dev/null 2>&1
   git -C "$anchor_repo" branch -f main HEAD
@@ -5521,7 +5747,7 @@ self_test() {
   printf 'ahead\n' >"$anchor_repo/AHEAD"
   git -C "$anchor_repo" add -- AHEAD
   git -C "$anchor_repo" -c user.name='install self-test' -c user.email="$anchor_email" \
-    -c core.hooksPath="$(mktemp -d)" commit -m "not-landed" >/dev/null
+    -c core.hooksPath="$tmp/git-hooks" commit -m "not-landed" >/dev/null
   write_real_provenance "$anchor_repo"
   : >"$INSTALL_LOG"
   INSTALL_DID_STAGE=0

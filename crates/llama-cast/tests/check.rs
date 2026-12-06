@@ -3,10 +3,10 @@
 
 mod common;
 
-use llama_cast::config::{Config, Font};
+use llama_cast::config::{Config, Font, StreamTextGate, WatchTextState, gate_stream_text};
 use llama_cast::encoder::Codec;
 use llama_cast::font::Psf2;
-use llama_cast::service::{cast_banner, check_output, font_is_auto};
+use llama_cast::service::{EXIT_CONFIG, cast_banner, check_output, font_is_auto};
 use llama_core::color::Rgb;
 use llama_core::gridfile::{self, GridCell, GridImage};
 
@@ -218,4 +218,26 @@ fn check_and_banner_name_stream_text_when_opted_in() {
     assert_eq!(output.status, 0);
     let banner = cast_banner(&cfg, "screen");
     assert!(banner.contains("stream_text true"), "{banner}");
+}
+
+/// `check_output` prints the flag and does not open watch.toml. `check` and
+/// `run` call the gate first: unknown text is exit 2 unless `stream_text`
+/// is set, and positive proof of `show_text = false` is allowed.
+#[test]
+fn unknown_watch_text_denies_unless_stream_text_is_set() {
+    let unknown = WatchTextState::Unknown("missing".to_owned());
+    match gate_stream_text(&unknown, false) {
+        StreamTextGate::Deny(message) => {
+            assert!(message.contains("cannot confirm"), "{message}");
+            assert!(message.contains("show_text = false"), "{message}");
+            assert!(message.contains("stream_text = true"), "{message}");
+            assert_eq!(EXIT_CONFIG, 2);
+        }
+        other => panic!("unknown watch text with stream_text false must deny: {other:?}"),
+    }
+    assert_eq!(gate_stream_text(&unknown, true), StreamTextGate::Allow);
+    assert_eq!(
+        gate_stream_text(&WatchTextState::Off, false),
+        StreamTextGate::Allow
+    );
 }

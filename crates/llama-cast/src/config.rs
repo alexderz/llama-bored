@@ -624,9 +624,10 @@ pub fn inspect_watch_show_text(path: &Path) -> WatchTextState {
     }
 }
 
-/// `stream_text` opts in to casting prompt and output text. Otherwise an
-/// explicit `show_text = true` (or the watch default) is refused, and an
-/// unreadable watch.toml is a warning.
+/// `stream_text` opts in to casting prompt and output text. Otherwise only
+/// positive proof of `[tty] show_text = false` is allowed. An explicit
+/// `show_text = true` (or the watch default) is refused. A missing,
+/// unreadable, or unparseable watch.toml is refused the same way.
 #[must_use]
 pub fn gate_stream_text(state: &WatchTextState, stream_text: bool) -> StreamTextGate {
     if stream_text {
@@ -637,8 +638,8 @@ pub fn gate_stream_text(state: &WatchTextState, stream_text: bool) -> StreamText
         WatchTextState::On => StreamTextGate::Deny(format!(
             "watch.toml has [tty] show_text enabled (default true; prompt and output text appear on tty11); set [tty] show_text = false in {WATCH_CONFIG_PATH} or stream_text = true in cast.toml"
         )),
-        WatchTextState::Unknown(reason) => StreamTextGate::Warn(format!(
-            "warning: could not confirm [tty] show_text = false ({reason}); set [tty] show_text = false in {WATCH_CONFIG_PATH} or stream_text = true in cast.toml"
+        WatchTextState::Unknown(reason) => StreamTextGate::Deny(format!(
+            "cannot confirm [tty] show_text = false in {WATCH_CONFIG_PATH} ({reason}); install watch.toml with show_text = false, or explicitly opt in with stream_text = true in cast.toml"
         )),
     }
 }

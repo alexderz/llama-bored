@@ -17,6 +17,8 @@
 # is verified. A symlink is refused before the missing-file skip, and the
 # default signers file (or any file when STAGE_CHECK_SIGNERS_OWNER=1) must
 # be root-owned and not group- or world-writable, as must its parent.
+# A POSIX ACL that grants write to anyone but root is refused on both, and
+# a missing or failing getfacl is a refusal.
 # On success the review prints the anchor summary.
 #
 # Usage: scripts/stage.sh REPO INSTALLED_SHA_FILE
@@ -1273,9 +1275,56 @@ signers_meta() {
   printf '%s\t%s\t%s\n' "$typ" "$uid" "$mode"
 }
 
-# Root-owned, not a symlink, not group- or world-writable.
+# STAGE_FAKE_SIGNERS_GETFACL, self-test only: getfacl --absolute-names
+# --omit-header --numeric text for the signers file and its parent.
+# install_real unsets it. The stat hook does not skip this check.
+signers_acl_text() {
+  local path=$1
+  if [[ -v STAGE_FAKE_SIGNERS_GETFACL ]]; then
+    printf '%s\n' "$STAGE_FAKE_SIGNERS_GETFACL"
+    return 0
+  fi
+  if ! command -v getfacl >/dev/null 2>&1; then
+    echo "stage.sh: getfacl is not available; cannot verify POSIX ACLs" >&2
+    return 1
+  fi
+  if ! getfacl --absolute-names --omit-header --numeric -- "$path"; then
+    echo "stage.sh: getfacl failed for $path" >&2
+    return 1
+  fi
+}
+
+# 0 when the line grants write to someone other than the owning user::
+# entry. group::, other::, and named user: or group: entries count.
+# default: entries count the same way. user:: never counts.
+signers_acl_line_grants_write() {
+  local line=$1 body perm
+  line="${line%$'\r'}"
+  [[ -z "$line" || "$line" == \#* ]] && return 1
+  body="$line"
+  if [[ "$body" == default:* ]]; then
+    body="${body#default:}"
+  fi
+  body="${body%%$'\t'*}"
+  body="${body%% #*}"
+  case "$body" in
+    user::*)
+      return 1
+      ;;
+    group::*|other::*|user:*:*|group:*:*)
+      perm="${body##*:}"
+      [[ "$perm" == *w* ]]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Root-owned, not a symlink, not group- or world-writable, and no POSIX
+# write ACL for anyone but the owning user:: entry.
 signers_path_ok() {
-  local path=$1 info typ uid mode dec
+  local path=$1 info typ uid mode dec acl line
   if ! info="$(signers_meta "$path")"; then
     echo "stage.sh: allowed signers path $path cannot be checked" >&2
     return 1
@@ -1302,13 +1351,24 @@ signers_path_ok() {
     echo "stage.sh: allowed signers path $path mode $mode is group or world writable" >&2
     return 1
   fi
+  if ! acl="$(signers_acl_text "$path")"; then
+    echo "stage.sh: allowed signers path $path cannot be checked for POSIX ACLs" >&2
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if signers_acl_line_grants_write "$line"; then
+      echo "stage.sh: allowed signers path $path POSIX ACL grants write to someone other than root ($line)" >&2
+      return 1
+    fi
+  done <<<"$acl"
 }
 
 # A symlink is refused before the missing-file skip, so a dangling symlink
 # does not look absent. A missing regular path skips signature checks.
 # A present file must be regular and non-empty. The default signers path,
 # and any path when STAGE_CHECK_SIGNERS_OWNER=1, must be root-owned and not
-# group- or world-writable, and so must its parent directory.
+# group- or world-writable, and free of a POSIX write ACL, and so must
+# its parent directory. A missing getfacl is a refusal.
 verify_release_signature() {
   local repo=$1 tip=$2
   local signers="${STAGE_ALLOWED_SIGNERS:-$DEFAULT_ALLOWED_SIGNERS}"
@@ -1466,7 +1526,7 @@ git_commit() {
   local email
   email="test$(printf '\x40')example.invalid"
   git -C "$repo" -c user.name='stage self-test' -c user.email="$email" \
-    -c core.hooksPath="$(mktemp -d)" commit -m "$message" >/dev/null
+    -c core.hooksPath="${STAGE_TEST_HOOKS:?}" commit -m "$message" >/dev/null
 }
 
 write_provenance() {
@@ -1489,6 +1549,7 @@ write_provenance() {
 
 self_test() {
   local tmp repo out first bare saved_tip sign_key signers sign_email
+  local parent saved_path acl_bin
   if [[ "$(id -u)" -eq 0 ]]; then
     echo "stage.sh: --self-test refuses to run as root" >&2
     exit 1
@@ -1508,6 +1569,10 @@ self_test() {
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf $(printf '%q' "$tmp")" RETURN
+  # git_commit runs the fixture's commits with hooks disabled. Keep that
+  # directory inside the trapped tree so the self-test leaks nothing.
+  STAGE_TEST_HOOKS="$tmp/git-hooks"
+  mkdir -p -- "$STAGE_TEST_HOOKS"
   repo="$tmp/repo"
   mkdir -p "$repo/src" "$repo/packaging" "$repo/target/release"
   printf 'lock\n' >"$repo/Cargo.lock"
@@ -2158,7 +2223,46 @@ EOF
     cat -- "$tmp/signer-parent.err" >&2
     exit 1
   fi
-  unset STAGE_CHECK_SIGNERS_OWNER STAGE_FAKE_SIGNERS_STAT
+  parent="$(dirname -- "$signers")"
+  STAGE_FAKE_SIGNERS_STAT="${signers}"$'\tfile\t0\t0644'$'\n'"${parent}"$'\tdir\t0\t0755'
+  STAGE_FAKE_SIGNERS_GETFACL=$'user::rw-\nuser:1000:rwx\ngroup::r--\nother::r--\n'
+  if signers_path_ok "$signers" >"$tmp/signer-acl.err" 2>&1; then
+    echo "stage self-test: named-user write ACE on allowed signers was accepted" >&2
+    exit 1
+  fi
+  if ! grep -F -q "user:1000:rwx" "$tmp/signer-acl.err"; then
+    echo "stage self-test: named-user write ACE on allowed signers was not named" >&2
+    cat -- "$tmp/signer-acl.err" >&2
+    exit 1
+  fi
+  if signers_path_ok "$parent" >"$tmp/signer-parent-acl.err" 2>&1; then
+    echo "stage self-test: named-user write ACE on the signers directory was accepted" >&2
+    exit 1
+  fi
+  if ! grep -F -q "user:1000:rwx" "$tmp/signer-parent-acl.err"; then
+    echo "stage self-test: named-user write ACE on the signers directory was not named" >&2
+    cat -- "$tmp/signer-parent-acl.err" >&2
+    exit 1
+  fi
+  unset STAGE_FAKE_SIGNERS_GETFACL
+  saved_path="$PATH"
+  acl_bin="$(mktemp -d "$tmp/acl-bin.XXXXXX")"
+  PATH="$acl_bin"
+  hash -r
+  if signers_path_ok "$signers" >"$tmp/signer-nogetfacl.err" 2>&1; then
+    PATH="$saved_path"
+    hash -r
+    echo "stage self-test: missing getfacl was accepted for allowed signers" >&2
+    exit 1
+  fi
+  PATH="$saved_path"
+  hash -r
+  if ! grep -F -q "getfacl is not available" "$tmp/signer-nogetfacl.err"; then
+    echo "stage self-test: missing getfacl was not named" >&2
+    cat -- "$tmp/signer-nogetfacl.err" >&2
+    exit 1
+  fi
+  unset STAGE_CHECK_SIGNERS_OWNER STAGE_FAKE_SIGNERS_STAT STAGE_FAKE_SIGNERS_GETFACL
   STAGE_ALLOWED_SIGNERS="$signers"
   if stage_review "$repo" "$tmp/INSTALLED_SHA" >"$tmp/unsigned.err" 2>&1; then
     echo "stage self-test: unsigned origin/main was accepted with allowed signers" >&2
@@ -2171,7 +2275,7 @@ EOF
   fi
   git -C "$repo" -c user.name='stage self-test' -c user.email="$sign_email" \
     -c gpg.format=ssh -c user.signingkey="$sign_key" \
-    -c core.hooksPath="$(mktemp -d)" \
+    -c core.hooksPath="$tmp/git-hooks" \
     commit --allow-empty -S -m "signed-tip" >/dev/null
   git -C "$repo" push origin HEAD:main >/dev/null 2>&1
   git -C "$repo" branch -f main HEAD

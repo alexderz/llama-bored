@@ -10,7 +10,7 @@ use llama_cast::config::{
     WatchTextState, expand, gate_stream_text, host_label, inspect_watch_show_text,
 };
 use llama_cast::encoder::{Codec, EncoderChoice, Settings};
-use llama_cast::service::{Command, parse_args};
+use llama_cast::service::{Command, EXIT_CONFIG, parse_args};
 
 const GOOD: &str = r#"
 listen = "0.0.0.0:19478"
@@ -646,14 +646,21 @@ fn watch_show_text_gates_the_stream() {
         other => panic!("{other:?}"),
     }
     match gate_stream_text(&unknown, false) {
-        StreamTextGate::Warn(message) => {
-            assert!(message.starts_with("warning:"), "{message}");
-            assert!(message.contains("show_text = false"), "{message}");
+        StreamTextGate::Deny(message) => {
+            assert!(
+                message.contains("cannot confirm [tty] show_text = false"),
+                "{message}"
+            );
+            assert!(message.contains("missing"), "{message}");
             assert!(message.contains(WATCH_CONFIG_PATH), "{message}");
+            assert!(message.contains("show_text = false"), "{message}");
             assert!(message.contains("stream_text = true"), "{message}");
+            assert!(message.contains("cast.toml"), "{message}");
+            assert_eq!(EXIT_CONFIG, 2);
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(gate_stream_text(&unknown, true), StreamTextGate::Allow);
 }
 
 #[test]

@@ -1617,7 +1617,7 @@ B-frames, no lookahead). The defaults below are in `cast.toml`:
 | `font` | `12x24` | `12x24`, `12x22`, `10x18` or `9x18`. In tty mode it must match `[tty] font` (`9x18` is not a tty11 font). Omit it in grid mode and the cast picks the largest shipped font whose cells fit in 1920x1080, or the smallest, cropped from the top-left, when none fits. A 213x60 grid at 9x18 is 1917x1080. A set value is used as written. |
 | `max_clients_per_ip` | `1` | Streams from one source address, `1..=max_clients`. A further stream from that address is `503` and does not start `ffmpeg`. |
 | `stream_idle_timeout_s` | `15` | Seconds without a successful stream write before the viewer is dropped and its encoder is killed. `5..=300`. |
-| `stream_text` | `false` | When false, `check` and `run` refuse while `[tty] show_text` is true (the watch default, so tty11 and the grid include prompt and output text). Set `[tty] show_text = false` in watch.toml, or set this to `true` to cast that text on purpose. A missing or unreadable watch.toml warns and continues. |
+| `stream_text` | `false` | When false, `check` and `run` refuse while `[tty] show_text` is true (the watch default, so tty11 and the grid include prompt and output text). Set `[tty] show_text = false` in watch.toml, or set this to `true` to cast that text on purpose. A missing, unreadable, or unparseable watch.toml is refused the same way. |
 
 Each viewer uses `bitrate_kbps` of LAN bandwidth. If the TV still waits,
 raise `preroll_s` or `bitrate_kbps`.
@@ -1641,8 +1641,9 @@ example `["192.168.1.40/32", "127.0.0.1/32"]`. Any host in `allow` can watch
 whatever the picture shows. tty11 and the grid file include the IN/OUT
 prompt and completion panels whenever `[tty] show_text = true` in
 watch.toml (the default), so an allowed peer can read prompt and output
-text unless that key is false. `check` and `run` refuse in that case
-unless `stream_text = true`. In tty mode it reads tty11's screen read-only.
+text unless that key is false. `check` and `run` refuse in that case,
+and when watch.toml is missing, unreadable, or unparseable, unless
+`stream_text = true`. In tty mode it reads tty11's screen read-only.
 In grid mode it reads the grid file. It also reads watch.toml, read-only,
 to see whether text is on. It writes no file, and connects to nothing. The
 installer installs it but never enables it.
@@ -1706,6 +1707,7 @@ when it stops, so a TV drops an old entry sooner.
 | All fans show one colour with `aura.chain[N]` | The fans are on a splitter. Use `fans = "mirrored"` or daisy-chain them |
 | Prometheus gets no answer | `allow`, `IPAddressAllow=` (and `llama-metrics check`'s warning when they differ), and the firewall; `llamabored_exporter_rejected_connections_total` counts refusals |
 | llama-cast refuses while `show_text` is true | tty11 is showing prompt and output text. Set `[tty] show_text = false`, or set `stream_text = true` in `cast.toml` |
+| llama-cast cannot confirm `show_text = false` | watch.toml is missing, unreadable, or unparseable. Install it with `[tty] show_text = false`, or set `stream_text = true` in `cast.toml` |
 | `llamabored_snapshot_stale` is 1 | llama-watch is down or behind |
 | `llama-view`: permission denied | Join `llama-view`, then log in again |
 | LCD stays on stock | Another tool (CoolerControl, liquidctl scripts) may drive the LCD. Run one |
