@@ -6,6 +6,12 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-06
+
+Hardened installer provenance and root-controlled staging, loopback-first defaults and stream limits for `llama-cast` and `llama-metrics`, multi-GPU telemetry and per-GPU dashboard rows, and burst-engine prefill and scroll fixes.
+
+Upgrading notes: stage built trees into a root-owned directory before running `sudo scripts/install.sh` (see `README.md` and `skills/install/SKILL.md`); `llama-cast` now refuses to stream while `[tty] show_text` is enabled (the default) unless `stream_text = true` is set in `cast.toml` or `show_text = false` is set in `watch.toml`; shipped `cast.example.toml`, `metrics.example.toml`, and their units now default to `127.0.0.1/32`.
+
 ### Security
 
 - The installer runs a printed rollback as a fixed set of `cp`, `mv`, `rmdir` and `rm` commands whose paths stay inside the rollback tree. Paths are resolved, and a symlink component under the destination is refused. It refuses to install unless the repository, its ancestors, the `target/` directory, `target/check-provenance.txt`, and every file and directory under `scripts/`, `packaging/`, `target/release/`, and `.git/` are root-owned, not symlinks, and not group- or world-writable. `.git` must be a real directory (a gitfile or a symlink is refused). A POSIX ACL that grants write to anyone but root is refused, including a named user or named group. A missing or failing `find` or `getfacl` is a refusal, not an empty result. On a root-owned sticky `TMPDIR` leaf, the mirrored `group::` and `other::` lines are the mode bits and are allowed. `TMPDIR` (or `/tmp` when it is unset) and its ancestors must be root-owned; only the leaf may be group- or world-writable, and only with the sticky bit. The release anchor is the published `origin/main` tip (read-only `ls-remote`, matching `refs/remotes/origin/main`, with HEAD an ancestor of that tip). That git runs with a clean environment (PATH, HOME, USER, LOGNAME, TMPDIR, and the locale and git-config pins only), so caller `GIT_*`, proxy, and ssh variables are ignored. It pins `safe.directory` to the repo and `core.sshCommand` to `/usr/bin/ssh -F /dev/null` with `ProxyCommand` and `LocalCommand` disabled. It refuses `refs/replace`, `.git/commondir`, grafts, alternates, `.git/config.worktree`, an `[include]` or `[includeIf]` section, or a repo `sshCommand`, `insteadOf`, `worktree`, or `worktreeConfig`. When `/etc/llama-bored/allowed_signers` is present, that tip's SSH signature must verify. A symlink at that path, including a dangling one, is refused, and the file and its parent must be root-owned, not group- or world-writable, and free of a POSIX write ACL. A local `refs/heads/main` is not enough. This does not protect against a fully compromised root, or a compromised origin that holds a trusted signing key.
@@ -13,24 +19,20 @@ All notable changes to llama-bored. Versions follow
 - llama-metrics' shipped allowlist is loopback. `check` warns when the systemd unit's effective `IPAddressAllow=` (the unit, then `*.conf` drop-ins in file-name order, including a drop-in that names a regular file, an empty assignment clearing the list) disagrees with `allow`. Equivalent spellings match: a bare address and its host prefix, a CIDR and its canonical form, and the loopback name as `127.0.0.1/32` and `::1/128`. An unparseable token is kept as written. `run` does not read the unit. The snapshot still carries no prompt or output text.
 - `rustix` is 1.1.6, which closes RUSTSEC-2026-0486.
 
-### Fixed
-
-- Multi-GPU watt and VRAM totals are omitted unless every selected device reported that field. A failure of every selected device reopens NVML, and an enumeration failure waits out the existing init backoff (DER-674).
-
 ### Added
 
-- llama-watch reads every selected GPU. Legacy host scalars stay aggregates, and a single GPU still omits the per-GPU list. Metrics add per-GPU series keyed by PCI bus ID and UUID. A model's GPU memory is summed across devices, with the device labels kept for a later display (DER-674).
+- llama-watch reads every selected GPU, drawing per-GPU tty rows, header temps, and gauge bands. Legacy host scalars stay aggregates, and a single GPU still omits the per-GPU list. Metrics add per-GPU series keyed by PCI bus ID and UUID. A model's GPU memory is summed across devices, with the device labels kept for display.
+
+### Fixed
+
+- Multi-GPU watt and VRAM totals are omitted unless every selected device reported that field. A failure of every selected device reopens NVML, and an enumeration failure waits out the existing init backoff.
+- Rate headlines and timeline consistently say WRITE for decode and READ for prefill, matching RECENT; token counts and generation states keep their names.
+- The READ timeline drops to 0 while a vLLM model's requests are all decoding, and shows its prefill speed only while one of them is prefilling, one prefill beside a decode included. The phase comes from the scrape's own counts: requests past their first token (time-to-first-token count minus end-to-end count) against `num_requests_running`; queued requests are not prefilling. When those counts do not add up, the read is stale, or the decode counter stalls, the timeline is unknown rather than a guess. A busy SGLang model is unknown on the timeline instead of holding its last prefill speed through its decode. The big READ number is unchanged.
+- IN scrolls only what the request appended, at prefill speed. For a capture (vLLM, SGLang, other engines without `/slots`) each request message is hashed, and the longest message prefix shared with one of the model's last eight captured requests marks what is new; IN starts at the first appended user or tool message, since an appended assistant message is the reply OUT already showed. A retry with nothing new sits at the end; a new conversation crosses all of IN. Without a message diff the uncached tokens (`input − cached`) mark the new tail. Characters per second are tok/s times the whole text's characters per token (four when its length is not known), not the capped tail's length over the whole prompt's tokens, which made a cached 32k-token prompt's tail crawl. The rate is the live one, else earlier turns', else this turn's own, else a fast 2,000 tok/s, and a measured rate that appears takes over without a jump. vLLM's request text exists only in llama-swap's capture of the finished request, so its IN arrives after the request completes and cannot scroll during prefill. OUT keeps its rules, with the same characters-per-token fix.
 
 ### Documentation
 
-
-- Document Fedora 45 Server installation and current two-GPU hardware (DER-674).
-
-### Fixed
-
-- Rate headlines and timeline consistently say WRITE for decode and READ for prefill, matching RECENT; token counts and generation states keep their names.
-- The READ timeline drops to 0 while a vLLM model's requests are all decoding, and shows its prefill speed only while one of them is prefilling, one prefill beside a decode included. The phase comes from the scrape's own counts: requests past their first token (time-to-first-token count minus end-to-end count) against `num_requests_running`; queued requests are not prefilling. When those counts do not add up, the read is stale, or the decode counter stalls, the timeline is unknown rather than a guess. A busy SGLang model is unknown on the timeline instead of holding its last prefill speed through its decode. The big READ number is unchanged (DER-451).
-- IN scrolls only what the request appended, at prefill speed. For a capture (vLLM, SGLang, other engines without `/slots`) each request message is hashed, and the longest message prefix shared with one of the model's last eight captured requests marks what is new; IN starts at the first appended user or tool message, since an appended assistant message is the reply OUT already showed. A retry with nothing new sits at the end; a new conversation crosses all of IN. Without a message diff the uncached tokens (`input − cached`) mark the new tail. Characters per second are tok/s times the whole text's characters per token (four when its length is not known), not the capped tail's length over the whole prompt's tokens, which made a cached 32k-token prompt's tail crawl. The rate is the live one, else earlier turns', else this turn's own, else a fast 2,000 tok/s, and a measured rate that appears takes over without a jump. vLLM's request text exists only in llama-swap's capture of the finished request, so its IN arrives after the request completes and cannot scroll during prefill. OUT keeps its rules, with the same characters-per-token fix (DER-451).
+- Document Fedora 45 Server installation, current two-GPU hardware, and root-owned installer staging.
 
 ## 0.7.2 — 2026-10-29
 
