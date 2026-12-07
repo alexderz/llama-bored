@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use crate::cli::{ColorSettings, Options};
+use crate::dash_render::render_dash;
 use crate::gridsrc::screen_of;
 use crate::pane::{
     Fit, InputEvent, InputParser, Titler, frame_period, header_engine, header_model, place,
@@ -13,7 +14,10 @@ use crate::render::Renderer;
 use crate::screen::{
     AttrLayout, Cell, Color, DecodeError, Screen, decode_screen_with, detect_layout,
 };
+use llama_core::backend::Backend;
+use llama_core::dash::DashState;
 use llama_core::gridfile::GridImage;
+use llama_core::wire::WireSnapshot;
 
 /// What the input asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,6 +103,30 @@ impl Session {
         self.paint(screen_of(image, self.segments), pane, out);
     }
 
+    /// The dash source: draw the native five-zone dashboard at exactly the
+    /// pane size, and title the pane with the active model and engine. There
+    /// is no crop hint: the renderer already fits the pane.
+    pub fn frame_dash(
+        &mut self,
+        pane: (u16, u16),
+        snap: Option<&WireSnapshot>,
+        dash: Option<&DashState>,
+        out: &mut Vec<u8>,
+    ) {
+        let screen = render_dash(pane, snap, dash);
+        let sizes = (pane, (screen.cols, screen.rows));
+        if self.last_sizes.is_some_and(|last| last != sizes) {
+            self.renderer.invalidate();
+        }
+        self.last_sizes = Some(sizes);
+        let (model, engine) = dash_title(dash);
+        out.extend_from_slice(&self.titler.update(model.as_deref(), engine));
+        out.extend_from_slice(
+            self.renderer
+                .render(screen.cols, screen.rows, &screen.cells),
+        );
+    }
+
     fn paint(&mut self, screen: Screen, pane: (u16, u16), out: &mut Vec<u8>) {
         let sizes = (pane, (screen.cols, screen.rows));
         if self.last_sizes.is_some_and(|last| last != sizes) {
@@ -171,6 +199,29 @@ impl Session {
     pub fn focused(&self) -> bool {
         self.focused
     }
+}
+
+/// The active lane's name and engine for the pane title; the first lane
+/// when none is active.
+fn dash_title(dash: Option<&DashState>) -> (Option<String>, Option<Backend>) {
+    let Some(lane) = dash.and_then(|dash| {
+        dash.lanes
+            .iter()
+            .find(|lane| lane.active)
+            .or_else(|| dash.lanes.first())
+    }) else {
+        return (None, None);
+    };
+    let backend = match lane.engine.to_ascii_lowercase().as_str() {
+        "llamacpp" | "llama.cpp" => Some(Backend::LlamaCpp),
+        "sglang" => Some(Backend::SgLang),
+        "vllm" => Some(Backend::Vllm),
+        "strata" => Some(Backend::Strata),
+        "tqllm" => Some(Backend::Tqllm),
+        "openai" => Some(Backend::OpenAi),
+        _ => None,
+    };
+    (Some(lane.name.clone()), backend)
 }
 
 #[cfg(test)]

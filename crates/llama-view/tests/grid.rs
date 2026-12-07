@@ -216,7 +216,7 @@ fn cli_source_flags() {
         |args: &[&str]| parse_args(std::iter::once("llama-view").chain(args.iter().copied()));
     let opts = parse(&[]).expect("defaults");
     assert_eq!(opts.source, None);
-    assert_eq!(source_kind(&opts, no_env), Ok(SourceKind::Vcsa));
+    assert_eq!(source_kind(&opts, no_env), Ok(SourceKind::Dash));
     assert_eq!(
         opts.grid_path(),
         PathBuf::from("/run/llama-watch-grid/grid")

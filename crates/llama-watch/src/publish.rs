@@ -139,6 +139,10 @@ pub struct SlotCtx {
 /// Publishes validated snapshots into one directory.
 pub struct Publisher<L> {
     dir: OwnedFd,
+    /// Optional second directory (group `llama-view`, `/run/llama-watch-grid`)
+    /// that receives the same validated bytes for `llama-view`'s dashboard.
+    view_dir: Option<OwnedFd>,
+    view_failed: bool,
     run_id: u64,
     seq: u64,
     max_bytes: usize,
@@ -163,6 +167,8 @@ impl<L: Sink> Publisher<L> {
         let run_id = random_u64().map_err(PublishError::Directory)?;
         Ok(Self {
             dir: opened,
+            view_dir: None,
+            view_failed: false,
             run_id,
             seq: 0,
             max_bytes: wire::MAX_BYTES,
@@ -171,6 +177,21 @@ impl<L: Sink> Publisher<L> {
             invalid_logged: false,
             log,
         })
+    }
+
+    /// Mirror every published file into `dir` too (`/run/llama-watch-grid`,
+    /// group `llama-view`). A missing or unreadable directory is not an
+    /// error: the primary snapshot keeps publishing and the mirror stays off.
+    pub fn with_view_dir(&mut self, dir: &Path) {
+        self.view_dir = rustix::fs::open(
+            dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok();
     }
 
     /// Reject encoded snapshots longer than `max_bytes`.
@@ -225,6 +246,7 @@ impl<L: Sink> Publisher<L> {
         }
         self.write_replace(&bytes)?;
         self.seq = seq;
+        self.mirror(TMP_NAME, FINAL_NAME, &bytes);
         self.invalid_logged = false;
         self.oversize_logged = false;
         Ok(())
@@ -248,6 +270,7 @@ impl<L: Sink> Publisher<L> {
             return Err(PublishError::TooLarge);
         }
         self.write_replace_named(DASH_TMP_NAME, DASH_FINAL_NAME, &bytes)?;
+        self.mirror(DASH_TMP_NAME, DASH_FINAL_NAME, &bytes);
         Ok(())
     }
 
@@ -261,29 +284,34 @@ impl<L: Sink> Publisher<L> {
         final_name: &str,
         bytes: &[u8],
     ) -> Result<(), PublishError> {
-        match rustix::fs::unlinkat(&self.dir, tmp_name, rustix::fs::AtFlags::empty()) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::NOENT) => {}
-            Err(err) => return Err(PublishError::Write(IoError::from(err))),
+        write_replace_in(&self.dir, tmp_name, final_name, bytes)
+    }
+
+    /// Copy the bytes the primary publish just wrote into `view_dir`, if one
+    /// is open. A failure here never affects the primary file: it is logged
+    /// once when it starts and once when it recovers.
+    fn mirror(&mut self, tmp_name: &str, final_name: &str, bytes: &[u8]) {
+        let Some(view) = self.view_dir.as_ref() else {
+            return;
+        };
+        match write_replace_in(view, tmp_name, final_name, bytes) {
+            Ok(()) => {
+                if self.view_failed {
+                    self.view_failed = false;
+                    log::emit(&mut self.log, Priority::Info, "view mirror: writes resumed");
+                }
+            }
+            Err(err) => {
+                if !self.view_failed {
+                    self.view_failed = true;
+                    log::emit(
+                        &mut self.log,
+                        Priority::Warning,
+                        &format!("view mirror: {err}"),
+                    );
+                }
+            }
         }
-        let file = rustix::fs::openat(
-            &self.dir,
-            tmp_name,
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            file_mode(),
-        )
-        .map_err(|err| PublishError::Write(IoError::from(err)))?;
-        rustix::fs::fchmod(&file, file_mode())
-            .map_err(|err| PublishError::Write(IoError::from(err)))?;
-        write_full(&file, bytes)?;
-        drop(file);
-        rustix::fs::renameat(&self.dir, tmp_name, &self.dir, final_name)
-            .map_err(|err| PublishError::Write(IoError::from(err)))?;
-        Ok(())
     }
 
     fn log_oversize(&mut self) {
@@ -881,6 +909,37 @@ fn random_u64() -> Result<u64, IoError> {
         filled += n;
     }
     Ok(u64::from_ne_bytes(buf))
+}
+
+fn write_replace_in(
+    dir: &OwnedFd,
+    tmp_name: &str,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<(), PublishError> {
+    match rustix::fs::unlinkat(dir, tmp_name, rustix::fs::AtFlags::empty()) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(err) => return Err(PublishError::Write(IoError::from(err))),
+    }
+    let file = rustix::fs::openat(
+        dir,
+        tmp_name,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        file_mode(),
+    )
+    .map_err(|err| PublishError::Write(IoError::from(err)))?;
+    rustix::fs::fchmod(&file, file_mode())
+        .map_err(|err| PublishError::Write(IoError::from(err)))?;
+    write_full(&file, bytes)?;
+    drop(file);
+    rustix::fs::renameat(dir, tmp_name, dir, final_name)
+        .map_err(|err| PublishError::Write(IoError::from(err)))?;
+    Ok(())
 }
 
 fn write_full(fd: &OwnedFd, mut bytes: &[u8]) -> Result<(), PublishError> {

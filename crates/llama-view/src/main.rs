@@ -10,8 +10,8 @@ use std::time::Instant;
 use llama_view::{
     CliError, ColorSettings, FOCUS_ON, HELP, MAX_VCSA_BYTES, Next, Options, RESTORE, RawInput,
     Session, SourceKind, SourceWatch, TermGuard, Wait, color_settings, device_paths, kiosk_wanted,
-    load_grid, now_unix_ms, parse_args, restored, source_kind, source_name, stale_secs,
-    tmux_window_wanted, vcsa_geometry, wait_input, wants_focus_reports,
+    load_grid, now_unix_ms, parse_args, read_dash, read_snapshot, restored, source_kind,
+    source_name, stale_secs, tmux_window_wanted, vcsa_geometry, wait_input, wants_focus_reports,
 };
 
 fn main() -> ExitCode {
@@ -69,6 +69,7 @@ fn mirror(
 ) -> io::Result<()> {
     let grid_path = opts.grid_path();
     let grid = kind == SourceKind::Grid;
+    let dash = kind == SourceKind::Dash;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         write_restore_stdout();
@@ -81,7 +82,7 @@ fn mirror(
     // kiosk mode it can be missing at any time (#104: an llama-watch
     // restart frees tty11 for a moment), so opening happens in the loop and
     // a failure is a status line, not an exit.
-    let mut source = if kiosk || grid {
+    let mut source = if kiosk || grid || dash {
         None
     } else {
         Some(open_source(
@@ -95,6 +96,13 @@ fn mirror(
     // bad file exits 1 before the terminal is touched.
     if grid && !kiosk {
         read_grid(&grid_path)?;
+    }
+    // The dash source has the same start-up rule for its snapshot: a missing
+    // or unreadable one exits 1 before the terminal is touched. The dash
+    // telemetry itself is optional (snapshot-only still draws).
+    if dash && !kiosk {
+        read_snapshot(opts.snapshot.as_deref())
+            .map_err(|err| io::Error::new(err.kind(), format!("dash: {err}")))?;
     }
 
     // Keyboard and focus reports, only when stdin is a terminal. Dropped
@@ -110,7 +118,9 @@ fn mirror(
     }
     let mut session = Session::new(&opts, colors, &host_name(), tmux_window, kiosk);
     let mut watch = SourceWatch::default();
-    let source_name = if grid {
+    let source_name = if dash {
+        "dash".to_string()
+    } else if grid {
         "grid".to_string()
     } else {
         source_name(opts.vt, opts.device.as_deref())
@@ -123,7 +133,17 @@ fn mirror(
     loop {
         // Every frame: the pane and tty11 can both change size at any time.
         let size = terminal_size();
-        if grid {
+        if dash {
+            dash_frame(
+                &opts,
+                kiosk,
+                &mut watch,
+                &source_name,
+                &mut session,
+                size,
+                &mut out,
+            )?;
+        } else if grid {
             grid_frame(
                 &grid_path,
                 kiosk,
@@ -204,6 +224,54 @@ fn mirror(
 /// [`load_grid`] with the path in the error, for stderr.
 fn read_grid(path: &Path) -> io::Result<llama_core::gridfile::GridImage> {
     load_grid(path).map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))
+}
+
+/// One frame of the dash source. The files are opened afresh every frame
+/// (llama-watch replaces them with a rename). Outside kiosk mode a snapshot
+/// read or decode error is returned (exit 1); a dash telemetry error is
+/// treated as snapshot-only, and a stale snapshot is drawn with its age in
+/// the footer. In kiosk mode any failure becomes a status line, retried every
+/// 2 s like the vcsa source.
+fn dash_frame(
+    opts: &Options,
+    kiosk: bool,
+    watch: &mut SourceWatch,
+    source_name: &str,
+    session: &mut Session,
+    size: (u16, u16),
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    out.clear();
+    if !kiosk {
+        let snap = read_snapshot(opts.snapshot.as_deref())
+            .map_err(|err| io::Error::new(err.kind(), format!("dash: {err}")))?;
+        let dash = read_dash(opts.dash.as_deref()).ok();
+        session.frame_dash(size, Some(&snap), dash.as_ref(), out);
+        return Ok(());
+    }
+    let now = Instant::now();
+    if !watch.due(now) {
+        if let Some(line) = watch.status_line() {
+            session.status_frame(size, line, out);
+        }
+        return Ok(());
+    }
+    let snap = read_snapshot(opts.snapshot.as_deref())
+        .map_err(|err| io::Error::new(err.kind(), format!("dash: {err}")));
+    match snap {
+        Ok(snap) => {
+            if watch.recovered() {
+                session.invalidate();
+            }
+            let dash = read_dash(opts.dash.as_deref()).ok();
+            session.frame_dash(size, Some(&snap), dash.as_ref(), out);
+        }
+        Err(err) => {
+            let line = watch.failed(source_name, &err.to_string(), now).to_string();
+            session.status_frame(size, &line, out);
+        }
+    }
+    Ok(())
 }
 
 /// One frame of the grid source (#107). The file is opened afresh every

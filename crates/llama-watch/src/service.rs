@@ -940,6 +940,12 @@ pub fn run(args: &RunArgs) -> i32 {
     if args.no_text {
         prepared.config = prepared.config.with_text_off();
     }
+    // The group-`llama-view` mirror (#v0.10): snapshot.json and dash.json also
+    // land in the grid directory, so `ssh -t host llama-view` needs no
+    // privileges beyond the group. Missing or unreadable leaves the mirror off.
+    if let Some(parent) = prepared.config.grid.path.parent() {
+        prepared.publisher.with_view_dir(parent);
+    }
     let now = Instant::now();
     // #42: keys on tty11 must not pause or draw on the dashboard. Only acts
     // when stdout is tty11; a failure is logged and the watcher carries on.

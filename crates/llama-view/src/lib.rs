@@ -2,6 +2,8 @@
 
 mod cli;
 mod color;
+mod dash_render;
+mod dash_src;
 mod gridsrc;
 mod input;
 mod kiosk;
@@ -16,6 +18,11 @@ pub use cli::{
 };
 
 pub use color::{ColorChoice, ColorMode, SgrTable, nearest_xterm256, xterm256_rgb};
+pub use dash_render::{heat_readout_color, render_dash};
+pub use dash_src::{
+    GRID_DASH_PATH, GRID_SNAPSHOT_PATH, WATCH_DASH_PATH, WATCH_SNAPSHOT_PATH, read_bounded,
+    read_dash, read_dash_from, read_snapshot, read_snapshot_from, snapshot_stale_secs,
+};
 pub use gridsrc::{STALE_AFTER_MS, load_grid, now_unix_ms, screen_of, stale_secs};
 pub use input::{RawInput, Wait, raw, restored, wait_input};
 pub use kiosk::{RETRY_PERIOD, SourceWatch, source_name, wants_focus_reports};

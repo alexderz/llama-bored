@@ -6,6 +6,25 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.10.0 — 2026-12-07
+
+Native five-zone terminal dashboard in `llama-view` (`--source dash`, new default), served by `llama-watch` without extra privileges.
+
+Upgrading notes: plain `llama-view` now defaults to `--source dash` (the five-zone terminal layout); pass `--source vcsa` or `--vt 11` for the legacy console mirror, or `--source grid` for the tty11 grid file.
+
+### Added
+
+- `llama-view` now opens a native five-zone terminal dashboard by default (`--source dash`), so `ssh -t host llama-view` needs no flags and no group membership beyond `llama-view`. It reads llama-watch's content-free `snapshot.json` and `dash.json` with a bounded, no-follow, regular-file reader (32 KiB / 256 KiB caps, `wire::parse_validated` and `dash::parse_validated`) from `/run/llama-watch-grid` first, then `/run/llama-watch`. `--snapshot PATH` and `--dash PATH` override either file directly. The renderer draws a responsive top strip (host, version, state pill, counts, HEAT bar and source, coolant, clock, uptime), SPEED/EFFORT/YIELD pillars, MODELS and HARDWARE, a dual-track TIMELINE with HEAT and YIELD strips, a content-free RECENT ledger, and a footer with source health and staleness (over 5 s), in the v0.9.1 palette with WCAG 4.5:1 heat readouts. Every cell is one column wide; small panes get a compact summary. The vcsa and grid sources and their flags are unchanged.
+- `llama-watch` mirrors the exact validated `snapshot.json` and `dash.json` bytes into the `[grid] path` directory (`/run/llama-watch-grid`, setgid `2750 llama-watch:llama-view`) when that directory is present, so group `llama-view` can read them. The mirror is atomic, `0640`, never follows a symlink, and a failure is logged once per transition without affecting the primary `/run/llama-watch` publish.
+
+### Security
+
+- Updated `serde_json` to `1.0.157` (addresses RUSTSEC-2026-0649 and RUSTSEC-2026-0650).
+
+### Tests
+
+- CLI resolution and conflicts for the new default, bounded-reader cases (valid, symlink, directory, oversize, grid-then-watch fallback), responsive layouts at 200x55, 140x42, 100x30, 80x24 and 40x12 including no-data and snapshot-only states, and the binary's `--once` path with synthetic snapshot and dash files.
+
 ## 0.9.1 — 2026-12-06
 
 Minimal 1-2 word dashboard labels across `llama-screen`, continuous 4.5:1 contrast across the heat readout ramp, ASCII telemetry separators, and idle status badge fix.
