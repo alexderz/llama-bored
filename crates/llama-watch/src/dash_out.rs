@@ -1,9 +1,10 @@
 //! Assemble content-free [`DashState`] for `llama-screen` (`/run/llama-watch/dash.json`).
 //!
 //! Computes effective throughput fallbacks (for engines without split prefill/decode
-//! timings), live and session energy yield (`tok/J`, `Wh / 1M out`), prefix cache
-//! leverage, per-model kinetic activity lanes (slots or token-cadence waveform),
-//! synchronized 6-minute dual-track timeline points, and recent yield rows.
+//! timings), prefix cache leverage, per-model kinetic activity lanes (slots or
+//! token-cadence waveform), synchronized 6-minute dual-track timeline points,
+//! and the content-free recent-request ledger. Energy and yield fields stay on
+//! the wire for older readers but are not drawn by the dashboards.
 //! Carries zero prompt or response text.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -214,7 +215,7 @@ pub fn build(
     }
 
     // Build per-model kinetic lanes (up to MAX_LANES).
-    let lanes = build_lanes(sample, llama, detail, model, history, gpu_w);
+    let lanes = build_lanes(sample, llama, detail, model, history);
 
     // Content-free recent request ledger (up to MAX_RECENT_ROWS).
     let recent = build_recent(model, gpu_w);
@@ -511,7 +512,6 @@ fn build_lanes(
     detail: &LlamaDetail,
     model: &TtyModel,
     history: &mut DashHistory,
-    gpu_w: Option<f64>,
 ) -> Vec<DashLane> {
     let mut lanes = Vec::new();
     for (idx, info) in llama.models.iter().take(MAX_LANES).enumerate() {
@@ -678,24 +678,18 @@ fn build_lanes(
             }
         }
 
-        // Per-lane rate + yield summary.
+        // Per-lane rate + cache summary. Energy yield stays out of the lane
+        // text; the dashboard's TEMPS/EFFORT cards carry the thermal story.
         let rate_text = if let Some(req) = recent_for_model {
             let eff = req.gen_tps.or_else(|| {
                 parse_dur_seconds(&req.dur)
                     .filter(|s| *s >= 0.05 && req.output_tok > 0)
                     .map(|s| req.output_tok as f64 / s)
             });
-            let card_w = matched_gpu
-                .and_then(|g| g.extra.power_mw)
-                .map(|mw| f64::from(mw) / 1000.0)
-                .or(gpu_w);
             let mut parts = Vec::new();
             if let Some(tps) = eff {
                 let prefix = if req.gen_tps.is_some() { "" } else { "~" };
                 parts.push(format!("{prefix}{tps:.0} t/s"));
-                if let Some(w) = card_w.filter(|w| *w >= 5.0) {
-                    parts.push(format!("{:.2} t/J", tps / w));
-                }
             }
             if !req.cached_unknown && req.input_tok > 0 {
                 let hit = (req.cached_tok as f64 / req.input_tok as f64) * 100.0;

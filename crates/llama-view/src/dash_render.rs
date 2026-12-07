@@ -1,14 +1,15 @@
-//! Native five-zone v0.9 terminal dashboard.
+//! Native five-zone v0.10.1 terminal dashboard.
 //!
 //! Draws exactly `cols × rows` cells from llama-watch's content-free
 //! `snapshot.json` and `dash.json`. Every character is single width, so a
 //! terminal never wraps or drifts a column. There are no file writes here.
 //!
-//! Zones: the top strip, SPEED/EFFORT/YIELD pillars, MODELS/HARDWARE, the
+//! Zones: the top strip, SPEED/EFFORT/TEMPS pillars, MODELS/HARDWARE, the
 //! TIMELINE, RECENT, and a footer. Small panes get a compact summary instead.
 
 use llama_core::color::{Rgb, act_color};
 use llama_core::dash::{DashLane, DashRecentRow, DashState};
+use llama_core::temps::{TempEntry, collect_all_temps};
 use llama_core::wire::{AiWire, GpuWire, ModelState, WireSnapshot};
 
 use crate::screen::{Cell, Color, Screen};
@@ -28,6 +29,7 @@ const GREEN: Color = Color::Rgb(0x30, 0xD1, 0x58);
 const AMBER: Color = Color::Rgb(0xFF, 0xB0, 0x30);
 const GOLD: Color = Color::Rgb(0xFF, 0xD0, 0x50);
 const RED: Color = Color::Rgb(0xFF, 0x2A, 0x14);
+const MAGENTA: Color = Color::Rgb(0xC2, 0x1C, 0xC8);
 
 const LANE_COLORS: [Color; 6] = [CRIMSON, SKY, AMBER, GREEN, CYAN, GOLD];
 const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -48,7 +50,12 @@ pub fn render_dash(
     let heat = heat_pct(snap);
     draw_top(&mut canvas, &state, snap, dash, heat);
 
-    let hero_h = if cols >= 102 { 6 } else { 4 };
+    let wide = cols >= 102;
+    let hero_h = if wide {
+        if rows >= 30 { 7 } else { 6 }
+    } else {
+        4
+    };
     let mut y = 1;
     draw_hero(
         &mut canvas,
@@ -56,19 +63,43 @@ pub fn render_dash(
         snap,
         dash,
         heat,
-        cols >= 102,
+        wide,
     );
     y += hero_h;
 
-    let timeline_h = if rows >= 28 {
+    if !wide {
+        // TEMPS spans the full width under the two hero pillars, so every
+        // sensor still fits on an 80x24 terminal.
+        let mut temps_h = if (19..22).contains(&rows) { 6 } else { 5 };
+        temps_h = temps_h.min(usize::from(rows).saturating_sub(y + 1));
+        if temps_h >= 3 {
+            draw_temps(
+                &mut canvas,
+                Rect::new(0, y, usize::from(cols), temps_h),
+                snap,
+            );
+            y += temps_h;
+        }
+    }
+
+    let timeline_h = if rows >= 30 {
         if rows >= 40 { 10 } else { 8 }
     } else {
         0
     };
     let footer_y = usize::from(rows) - 1;
+    let timeline_h = timeline_h.min(footer_y.saturating_sub(y).saturating_sub(5));
     let available = footer_y.saturating_sub(y).saturating_sub(timeline_h);
-    let (middle_h, recent_h) = if rows >= 22 && available >= 11 {
-        let middle = ((available * 3) / 5).clamp(8, 14).min(available - 3);
+    let (middle_h, recent_h) = if rows >= 22 && available >= 10 {
+        // Narrow panes stack HARDWARE under MODELS, so both need four rows
+        // (a header, GPU0 and GPU1) and RECENT keeps five (header plus two
+        // requests): eight rows for the middle band on an 80x24 terminal.
+        let middle = if !wide && available >= 12 {
+            ((available * 3) / 5).clamp(8, 16)
+        } else {
+            ((available * 3) / 5).clamp(7, 16)
+        }
+        .min(available.saturating_sub(4));
         (middle, available - middle)
     } else {
         (available, 0)
@@ -560,24 +591,42 @@ fn draw_hero(
     heat: Option<f32>,
     wide: bool,
 ) {
-    let gap = 1;
-    let width = r.w.saturating_sub(gap * 2) / 3;
+    if wide {
+        // Three side-by-side pillars: SPEED 31%, EFFORT 31%, TEMPS 38%.
+        let speed_w = (r.w * 31) / 100;
+        let effort_w = (r.w * 31) / 100;
+        let temps_w = r.w.saturating_sub(speed_w + effort_w + 2);
+        if speed_w < 6 || effort_w < 6 || temps_w < 6 {
+            return;
+        }
+        draw_speed(canvas, Rect::new(r.x, r.y, speed_w, r.h), snap, dash, true);
+        draw_effort(
+            canvas,
+            Rect::new(r.x + speed_w + 1, r.y, effort_w, r.h),
+            snap,
+            dash,
+            heat,
+        );
+        draw_temps(
+            canvas,
+            Rect::new(r.x + speed_w + effort_w + 2, r.y, temps_w, r.h),
+            snap,
+        );
+        return;
+    }
+    // Narrow: SPEED and EFFORT side by side; TEMPS is drawn full width below.
+    let width = r.w.saturating_sub(1) / 2;
     if width < 6 {
         return;
     }
-    let cards = [
-        Rect::new(r.x, r.y, width, r.h),
-        Rect::new(r.x + width + gap, r.y, width, r.h),
-        Rect::new(
-            r.x + (width + gap) * 2,
-            r.y,
-            r.w.saturating_sub((width + gap) * 2),
-            r.h,
-        ),
-    ];
-    draw_speed(canvas, cards[0], snap, dash, wide);
-    draw_effort(canvas, cards[1], snap, dash, heat, wide);
-    draw_yield(canvas, cards[2], snap, dash, wide);
+    draw_speed(canvas, Rect::new(r.x, r.y, width, r.h), snap, dash, false);
+    draw_effort(
+        canvas,
+        Rect::new(r.x + width + 1, r.y, r.w.saturating_sub(width + 1), r.h),
+        snap,
+        dash,
+        heat,
+    );
 }
 
 /// One pillar cell: label, value and the value's colour.
@@ -696,26 +745,90 @@ fn draw_speed(
     let write = speed.and_then(|s| s.write_tps);
     let read = speed.and_then(|s| s.read_tps);
     let running = speed.map(|s| s.running).unwrap_or(0);
+    let queued = speed.map(|s| s.queued).unwrap_or(0);
     let ttft = speed.and_then(|s| s.ttft_ms);
     let itl = speed.and_then(|s| s.itl_p50_ms);
-    let spec = speed.map(|s| s.spec_summary.as_str()).unwrap_or("");
+    let cache = dash.and_then(|d| d.yield_stats.cache_hit_pct);
     let scan = speed.and_then(|s| s.ctx_scanned_tps);
+    let spec = speed.map(|s| s.spec_summary.as_str()).unwrap_or("");
     let content = r.w.saturating_sub(3);
     let y = r.y + 1;
-    let mut left: Vec<PillarCell> = vec![("WRITE", fmt_tps(write), CRIMSON)];
-    let mut right: Vec<PillarCell> = vec![("READ", fmt_tps(read), SKY)];
-    if r.h >= 4 {
-        left.push(("STREAMS", running.to_string(), TEXT_MAIN));
-        right.push(("TTFT", fmt_ms(ttft), CYAN));
-    }
-    if wide && r.h >= 6 {
-        left.push(("ITL", fmt_ms(itl), CYAN));
+    let last = r.bottom().saturating_sub(1);
+
+    let streams = if queued > 0 {
+        format!("{running}+{queued}q")
+    } else {
+        running.to_string()
+    };
+    let left: Vec<PillarCell> = vec![
+        ("WRITE", fmt_tps(write), CRIMSON),
+        ("STREAMS", streams, TEXT_MAIN),
+        ("TTFT", fmt_ms(ttft), CYAN),
+    ];
+    let mut right: Vec<PillarCell> =
+        vec![("READ", fmt_tps(read), SKY), ("CACHE", fmt_pct(cache), SKY)];
+    // ITL when the engine reports it; SCAN takes its place otherwise.
+    if itl.is_some() || !wide {
+        right.push(("ITL", fmt_ms(itl), CYAN));
+    } else {
         right.push(("SCAN", fmt_tps(scan), TEXT_MUTED));
     }
     let next = draw_pillar_cells(canvas, r, y, &left, &right);
-    if !spec.is_empty() && next < r.bottom().saturating_sub(1) {
-        let text = clip(&format!("SPEC {spec}"), content);
-        canvas.text(r.x + 2, next, &text, TEXT_DIM, CARD);
+    if !wide {
+        return;
+    }
+
+    // Compact SESSION ledger (out / in / reqs, err in red), then SPEC /
+    // SCAN when the fifth row fits.
+    if let Some(stats) = dash.map(|d| &d.yield_stats) {
+        if next < last {
+            let prefix = format!(
+                "SESSION {}/{}/{}",
+                fmt_tokens(stats.session_out_tokens),
+                fmt_tokens(stats.session_prompt_tokens),
+                stats.session_req_ok
+            );
+            let err = stats.session_req_err;
+            let suffix = if err > 0 {
+                format!(" {err} ERR")
+            } else {
+                String::new()
+            };
+            let room = content.saturating_sub(suffix.chars().count());
+            let at = canvas.text(r.x + 2, next, &clip(&prefix, room), TEXT_MUTED, CARD);
+            if !suffix.is_empty() && at < r.x + r.w - 2 {
+                canvas.text(
+                    at,
+                    next,
+                    &clip(&suffix, (r.x + r.w - 2).saturating_sub(at)),
+                    RED,
+                    CARD,
+                );
+            }
+        }
+        if next + 1 < last {
+            let mut at = r.x + 2;
+            // SCAN only shares row 5 when ITL was reported; without it SPEC
+            // owns the whole content width instead of half of it.
+            let spec_room = if itl.is_some() { content / 2 } else { content };
+            if !spec.is_empty() {
+                let text = format!("SPEC {spec}");
+                at = canvas.text(at, next + 1, &clip(&text, spec_room), TEXT_DIM, CARD) + 1;
+            }
+            if itl.is_some() {
+                let text = format!("SCAN {}", fmt_tps(scan));
+                let room = (r.x + r.w - 2).saturating_sub(at);
+                if room > 5 {
+                    canvas.text_right(
+                        r.x + r.w - 2,
+                        next + 1,
+                        &clip(&text, room),
+                        TEXT_MUTED,
+                        CARD,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -725,7 +838,6 @@ fn draw_effort(
     snap: Option<&WireSnapshot>,
     dash: Option<&DashState>,
     heat: Option<f32>,
-    wide: bool,
 ) {
     let led = [("LED: THERMAL".to_string(), GOLD)];
     card(canvas, r, "EFFORT", &led);
@@ -736,133 +848,371 @@ fn draw_effort(
         .or_else(|| host.and_then(|host| host.effort_pct));
     let power = host.and_then(|host| host.gpu_w);
     let limit = host.and_then(|host| host.gpu_limit_w);
-    let cpu = host.and_then(|host| host.cpu_c);
     let cool = host.and_then(|host| host.coolant_c);
     let content = r.w.saturating_sub(3);
     let y = r.y + 1;
+    let last = r.bottom().saturating_sub(1);
     let left: Vec<PillarCell> = vec![(
         "THERMAL",
         fmt_pct(thermal),
         rgb_color(heat_readout_color(thermal.unwrap_or(0.0))),
     )];
     let right: Vec<PillarCell> = vec![("LOAD", fmt_pct(load), SKY)];
-    let next = draw_pillar_cells(canvas, r, y, &left, &right);
-    let last = r.bottom().saturating_sub(1);
+    let mut next = draw_pillar_cells(canvas, r, y, &left, &right);
+
+    // POWER total and limit, with per-GPU watts when they fit.
     if next < last {
-        let text = match (power, limit) {
+        let mut text = match (power, limit) {
             (Some(power), Some(limit)) => format!("POWER {power:.0}/{limit:.0}W"),
             (Some(power), None) => format!("POWER {power:.0}W"),
             _ => "POWER --".to_string(),
         };
+        if let Some(snap) = snap {
+            let mut parts = Vec::new();
+            for gpu in &snap.gpus {
+                if let Some(watts) = gpu.gpu_w {
+                    let label = if gpu.label.is_empty() {
+                        format!("G{}", gpu.index)
+                    } else {
+                        gpu.label.clone()
+                    };
+                    parts.push(format!("{label} {watts:.0}W"));
+                }
+            }
+            let suffix = if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", parts.join(" "))
+            };
+            if text.chars().count() + suffix.chars().count() <= content {
+                text.push_str(&suffix);
+            }
+        }
         canvas.text(r.x + 2, next, &clip(&text, content), AMBER, CARD);
+        next += 1;
     }
-    if wide && r.h >= 6 {
-        if next + 1 < last {
-            let temps = format!("CPU {}  COOL {}", fmt_c(cpu), fmt_c(cool));
-            canvas.text(r.x + 2, next + 1, &clip(&temps, content), TEXT_MUTED, CARD);
-        }
-        let chips = chip_temps(snap);
-        if !chips.is_empty() && next + 2 < last {
-            canvas.text(r.x + 2, next + 2, &clip(&chips, content), TEXT_MUTED, CARD);
-        }
-    }
-    let _ = dash;
-}
 
-/// Board sensors as `llama-screen` names them: an NVMe `Composite` sensor is
-/// `NV0`/`NV1` in order, the board's `AUXTIN1` is `VRM`, and the first
-/// network chip is `NIC`. GPU temperatures stay in the HARDWARE card.
-fn chip_temps(snap: Option<&WireSnapshot>) -> String {
-    let Some(snap) = snap else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    let mut nvme = 0_usize;
-    let mut saw_vrm = false;
-    let mut saw_nic = false;
-    for temp in &snap.temps {
-        let celsius = f32::from(temp.tenths) / 10.0;
-        if temp.chip.starts_with("nvme") && temp.sensor.eq_ignore_ascii_case("Composite") {
-            parts.push(format!("NV{nvme} {celsius:.0}°"));
-            nvme += 1;
-        } else if (temp.chip.starts_with("nct") || temp.chip.starts_with("it87"))
-            && temp.sensor.starts_with("AUXTIN1")
-            && !saw_vrm
-        {
-            saw_vrm = true;
-            parts.push(format!("VRM {celsius:.0}°"));
-        } else if (temp.chip.starts_with("r8169")
-            || temp.chip.starts_with("igc")
-            || temp.chip.starts_with("igb"))
-            && !saw_nic
-        {
-            saw_nic = true;
-            parts.push(format!("NIC {celsius:.0}°"));
-        }
-    }
-    parts.join("  ")
-}
-
-fn draw_yield(
-    canvas: &mut Canvas,
-    r: Rect,
-    snap: Option<&WireSnapshot>,
-    dash: Option<&DashState>,
-    wide: bool,
-) {
-    card(canvas, r, "YIELD", &[]);
-    let stats = dash.map(|d| &d.yield_stats);
-    let tok_j = stats.and_then(|s| s.out_tok_per_j);
-    let cache = stats.and_then(|s| s.cache_hit_pct);
-    let callout = yield_callout(snap, dash);
-    let out_tokens = stats.map(|s| s.session_out_tokens).unwrap_or(0);
-    let prompt = stats.map(|s| s.session_prompt_tokens).unwrap_or(0);
-    let reqs = stats.map(|s| s.session_req_ok).unwrap_or(0);
-    let content = r.w.saturating_sub(3);
-    let y = r.y + 1;
-    let left: Vec<PillarCell> = vec![("TOK/J", fmt_float(tok_j), GREEN)];
-    let right: Vec<PillarCell> = vec![("CACHE", fmt_pct(cache), SKY)];
-    let next = draw_pillar_cells(canvas, r, y, &left, &right);
-    let last = r.bottom().saturating_sub(1);
+    // Roofline / system-state callout, moved from the old YIELD card.
     if next < last {
-        canvas.text(r.x + 2, next, &clip(&callout, content), GOLD, CARD);
+        let callout = effort_callout(snap, dash);
+        canvas.text(
+            r.x + 2,
+            next,
+            &clip(&format!("• {callout}"), content),
+            GOLD,
+            CARD,
+        );
+        next += 1;
     }
-    if wide && r.h >= 6 {
-        if next + 1 < last {
-            let text = format!("SESSION {out_tokens} out  {prompt} in  {reqs} req");
-            canvas.text(r.x + 2, next + 1, &clip(&text, content), TEXT_MUTED, CARD);
-        }
-        if let Some(stats) = stats
-            && next + 2 < last
-        {
-            let text = format!(
-                "ENERGY {:.2} Wh  ERR {}",
-                stats.session_energy_wh, stats.session_req_err
-            );
-            canvas.text(r.x + 2, next + 2, &clip(&text, content), TEXT_DIM, CARD);
+
+    // Compact COOL / PEAK summary row.
+    if next < last {
+        let entries = snap.map(collect_all_temps).unwrap_or_default();
+        let peak = entries
+            .iter()
+            .map(|entry| entry.celsius)
+            .filter(|celsius| celsius.is_finite())
+            .fold(f32::MIN, f32::max);
+        let peak_strain = entries
+            .iter()
+            .filter(|entry| entry.celsius == peak)
+            .map(|entry| entry.strain_pct)
+            .fold(0.0f32, f32::max);
+        let mut at = r.x + 2;
+        let cool_text = match cool {
+            Some(cool) if cool.is_finite() => format!("COOL {cool:.1}°  "),
+            _ => format!("COOL {}  ", fmt_c(cool)),
+        };
+        at = canvas.text(at, next, &clip(&cool_text, content), TEXT_MUTED, CARD);
+        let peak_text = if entries.is_empty() {
+            "PEAK --".to_string()
+        } else {
+            format!("PEAK {peak:.0}°")
+        };
+        let room = (r.x + r.w - 2).saturating_sub(at);
+        if room > 5 {
+            let color = if entries.is_empty() {
+                TEXT_DIM
+            } else {
+                strain_color(peak_strain)
+            };
+            canvas.text(at, next, &clip(&peak_text, room), color, CARD);
         }
     }
 }
 
-fn yield_callout(snap: Option<&WireSnapshot>, dash: Option<&DashState>) -> String {
+fn effort_callout(snap: Option<&WireSnapshot>, dash: Option<&DashState>) -> String {
     if let Some(dash) = dash {
         if matches!(dash.state.as_str(), "ai_down" | "no_llama") {
             return "AI DOWN".to_string();
+        }
+        if !dash.yield_stats.roofline.is_empty() {
+            return dash.yield_stats.roofline.clone();
         }
         let idle = dash.speed.running == 0 && dash.lanes.iter().all(|lane| !lane.active);
         if idle && let Some(cool) = snap.and_then(|snap| snap.host.coolant_c) {
             return format!("IDLE - {cool:.1}C");
         }
     }
-    if let Some(source) = snap.and_then(|snap| snap.host.effort_source.as_deref())
-        && source.to_ascii_uppercase().contains("PWR")
-        && let Some(limit) = snap.and_then(|snap| snap.host.gpu_limit_w)
-    {
-        let label = source.trim_end_matches("PWR").trim_end_matches(' ').trim();
-        let label = if label.is_empty() { "GPU" } else { label };
-        return format!("{} PWR-CAP {limit:.0}W", clip(label, 10));
-    }
     "NO DATA".to_string()
+}
+
+/// TEMPS: every sensor from the shared collector, in an adaptive grid.
+///
+/// Columns are sized to their contents (label, one space, value) and filled
+/// top-to-bottom, so a six-character `CPUTIN` still keeps its space at 102
+/// columns while short labels stretch into the leftover width.
+fn draw_temps(canvas: &mut Canvas, r: Rect, snap: Option<&WireSnapshot>) {
+    let entries: Vec<TempEntry> = snap.map(collect_all_temps).unwrap_or_default();
+    let peak = entries
+        .iter()
+        .map(|entry| entry.celsius)
+        .filter(|celsius| celsius.is_finite())
+        .fold(f32::MIN, f32::max);
+    let peak_strain = entries
+        .iter()
+        .filter(|entry| entry.celsius == peak)
+        .map(|entry| entry.strain_pct)
+        .fold(0.0f32, f32::max);
+    let note = if entries.is_empty() {
+        "0 sensors".to_string()
+    } else {
+        format!("{} · max {peak:.0}°C", entries.len())
+    };
+    let note_color = if entries.is_empty() {
+        TEXT_DIM
+    } else {
+        strain_color(peak_strain)
+    };
+    card(canvas, r, "TEMPS", &[(note, note_color)]);
+    if entries.is_empty() {
+        canvas.text(r.x + 2, r.y + 1, "NO SENSORS", TEXT_DIM, CARD);
+        return;
+    }
+    let inner_h = r.h.saturating_sub(2);
+    if r.w <= 2 || inner_h == 0 {
+        return;
+    }
+
+    // Two columns of breathing room inside the card and a degree on every
+    // reading are the clean case. Each is given up only where a tight pane
+    // (102 columns and the like) leaves no other way to fit all sensors:
+    // padding first, then the degree suffix.
+    let mut chosen = None;
+    for (pad, degrees) in [(2_usize, true), (2, false), (1, true), (1, false)] {
+        let content = r.w.saturating_sub(pad * 2);
+        if content == 0 {
+            continue;
+        }
+        if let Some(grid) = TempsGrid::fitted(&entries, content, inner_h, degrees) {
+            chosen = Some((pad, degrees, grid));
+            break;
+        }
+    }
+    let (pad, degrees, grid) = match chosen {
+        Some(chosen) => chosen,
+        // Too tight for every sensor at its natural width: clip into uniform
+        // cells and say on the last row how many sensors were left out.
+        None => (
+            1,
+            false,
+            TempsGrid::squeezed(&entries, r.w.saturating_sub(2), inner_h, false),
+        ),
+    };
+    let mut starts = Vec::with_capacity(grid.cols);
+    let mut at = r.x + pad;
+    for width in &grid.widths {
+        starts.push(at);
+        at += width + 1;
+    }
+    for (index, entry) in entries.iter().take(grid.shown).enumerate() {
+        let col = index / grid.rows;
+        let row = index % grid.rows;
+        draw_temp_cell(
+            canvas,
+            starts[col],
+            r.y + 1 + row,
+            grid.widths[col],
+            entry,
+            degrees,
+        );
+    }
+    if grid.truncated > 0 {
+        let index = grid.shown;
+        let col = index / grid.rows;
+        let row = index % grid.rows;
+        canvas.text(
+            starts[col],
+            r.y + 1 + row,
+            &clip(&format!("+{}", grid.truncated), grid.widths[col]),
+            TEXT_DIM,
+            CARD,
+        );
+    }
+}
+
+/// One TEMPS grid: column widths, row count and how many sensors it shows.
+struct TempsGrid {
+    cols: usize,
+    rows: usize,
+    widths: Vec<usize>,
+    shown: usize,
+    truncated: usize,
+}
+
+impl TempsGrid {
+    /// Lay `entries` out in `content` columns without clipping a label and
+    /// without dropping a sensor; `None` when that does not fit.
+    fn fitted(
+        entries: &[TempEntry],
+        content: usize,
+        inner_h: usize,
+        degrees: bool,
+    ) -> Option<Self> {
+        let count = entries.len();
+        let rows = inner_h.min(count);
+        if rows == 0 {
+            return None;
+        }
+        // Nine columns is the tightest cell that holds a six-character label,
+        // one space and a two-character reading. Fill the available height
+        // with as few columns as that allows, then widen the cells with the
+        // leftover.
+        let max_cols = (content / 9).clamp(1, 8);
+        let cols = count.div_ceil(rows);
+        if cols > max_cols {
+            return None;
+        }
+        let mut grid = Self::natural(entries, count, rows, cols, degrees);
+        if grid.natural_width() > content {
+            return None;
+        }
+        grid.spread(content);
+        Some(grid)
+    }
+
+    /// The clipped fallback for a pane where no natural grid fits: uniform
+    /// cells and one row reserved for a `+N` count.
+    fn squeezed(entries: &[TempEntry], content: usize, inner_h: usize, degrees: bool) -> Self {
+        let count = entries.len();
+        let max_cols = (content / 9).clamp(1, 8);
+        let mut rows = inner_h.min(count).max(1);
+        let mut cols = count.div_ceil(rows);
+        if cols > max_cols {
+            cols = max_cols;
+            rows = count.div_ceil(cols).min(rows);
+        }
+        let capacity = cols.saturating_mul(rows).max(1);
+        let mut shown = count.min(capacity);
+        let mut truncated = count - shown;
+        if truncated > 0 {
+            shown = capacity - 1;
+            truncated = count - shown;
+        }
+        let mut grid = Self::natural(entries, shown, rows, cols, degrees);
+        let gaps = cols.saturating_sub(1);
+        if grid.natural_width() > content {
+            let cell = (content.saturating_sub(gaps) / cols.max(1)).max(1);
+            grid.widths = vec![cell; cols];
+        } else {
+            grid.spread(content);
+        }
+        grid.shown = shown;
+        grid.truncated = truncated;
+        grid
+    }
+
+    /// Natural width per column: label, one space, reading.
+    fn natural(
+        entries: &[TempEntry],
+        shown: usize,
+        rows: usize,
+        cols: usize,
+        degrees: bool,
+    ) -> Self {
+        let mut widths = vec![0_usize; cols];
+        for (index, entry) in entries.iter().take(shown).enumerate() {
+            let col = index / rows;
+            if col >= cols {
+                break;
+            }
+            let need = entry.label.chars().count() + 1 + temp_text(entry, degrees).chars().count();
+            widths[col] = widths[col].max(need);
+        }
+        Self {
+            cols,
+            rows,
+            widths,
+            shown,
+            truncated: 0,
+        }
+    }
+
+    fn natural_width(&self) -> usize {
+        self.widths.iter().sum::<usize>() + self.cols.saturating_sub(1)
+    }
+
+    /// Share the leftover columns evenly so short labels stretch.
+    fn spread(&mut self, content: usize) {
+        let cols = self.cols.max(1);
+        let mut extra = content.saturating_sub(self.natural_width());
+        for width in &mut self.widths {
+            let add = extra / cols;
+            *width += add;
+            extra -= add;
+        }
+        for width in &mut self.widths {
+            if extra == 0 {
+                break;
+            }
+            *width += 1;
+            extra -= 1;
+        }
+    }
+}
+
+fn draw_temp_cell(
+    canvas: &mut Canvas,
+    x: usize,
+    y: usize,
+    width: usize,
+    entry: &TempEntry,
+    degrees: bool,
+) {
+    let value = temp_text(entry, degrees);
+    let value_w = value.chars().count();
+    let color = strain_color(entry.strain_pct);
+    if width <= value_w {
+        canvas.text(x, y, &clip(&value, width), color, CARD);
+        return;
+    }
+    let room = width - value_w - 1;
+    let label = clip(&entry.label, room);
+    canvas.text(x, y, &label, TEXT_DIM, CARD);
+    canvas.text(x + width - value_w, y, &value, color, CARD);
+}
+
+/// Thermal-strain colour thresholds shared with `llama-screen`.
+fn strain_color(strain: f32) -> Color {
+    if strain >= 100.0 {
+        RED
+    } else if strain >= 75.0 {
+        AMBER
+    } else if strain >= 50.0 {
+        MAGENTA
+    } else {
+        SKY
+    }
+}
+
+fn temp_text(entry: &TempEntry, degrees: bool) -> String {
+    let tenths = entry.show_tenths;
+    match (tenths, degrees) {
+        (true, true) => format!("{:.1}°", entry.celsius),
+        (true, false) => format!("{:.1}", entry.celsius),
+        (false, true) => format!("{:.0}°", entry.celsius),
+        (false, false) => format!("{:.0}", entry.celsius),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -894,7 +1244,9 @@ fn draw_middle(
             .map(|dash| dash.lanes.len() * 3 + 2)
             .unwrap_or(4)
             .clamp(4, 8);
-        let models_h = needed.min(r.h.saturating_sub(3)).max(3);
+        // A four-row MODELS card and a four-row HARDWARE card fit side by
+        // side vertically at 80x24, where both GPUs must stay visible.
+        let models_h = needed.min(r.h.saturating_sub(4)).max(3);
         draw_models(canvas, Rect::new(r.x, r.y, r.w, models_h), dash, snap);
         draw_hardware(
             canvas,
@@ -1370,7 +1722,6 @@ fn draw_timeline(canvas: &mut Canvas, r: Rect, dash: Option<&DashState>) {
         ("WRITE".to_string(), CRIMSON),
         ("READ".to_string(), CYAN),
         ("HEAT".to_string(), GOLD),
-        ("YIELD".to_string(), GREEN),
     ];
     card(canvas, r, "TIMELINE", &legend);
     let Some(dash) = dash.filter(|dash| !dash.timeline.is_empty()) else {
@@ -1378,8 +1729,10 @@ fn draw_timeline(canvas: &mut Canvas, r: Rect, dash: Option<&DashState>) {
         return;
     };
     let points = &dash.timeline;
-    let up = ((r.h.saturating_sub(6)) / 2).max(1);
-    let down = up;
+    // The removed YIELD strip leaves one more row for the WRITE/READ bars.
+    let span = r.h.saturating_sub(5);
+    let up = span.div_ceil(2).max(1);
+    let down = span.saturating_sub(up).max(1);
     let chart_w = r.w.saturating_sub(2);
     let x0 = r.x + 1;
     let y0 = r.y + 1;
@@ -1429,25 +1782,15 @@ fn draw_timeline(canvas: &mut Canvas, r: Rect, dash: Option<&DashState>) {
         canvas.text(x0 + x, markers_y, &format!("-{minute}m"), TEXT_DIM, CARD);
     }
     let heat_y = markers_y + 1;
-    let heat: Vec<f32> = points.iter().map(|p| p.thermal_pct).collect();
-    canvas.text(r.x + 1, heat_y, "HEAT", TEXT_DIM, CARD);
-    let heat_w = chart_w.saturating_sub(6);
-    let start = heat.len().saturating_sub(heat_w);
-    for (i, value) in heat[start..].iter().enumerate() {
-        let color = rgb_color(heat_readout_color(*value));
-        let idx = ((value.clamp(0.0, 125.0) / 125.0) * 8.0).round() as usize;
-        canvas.put(r.x + 7 + i, heat_y, EIGHTHS[idx.min(8)], color, CARD);
-    }
-    let yield_y = heat_y + 1;
-    if yield_y < r.bottom() - 1 {
-        let yields: Vec<f32> = points.iter().map(|p| p.yield_tok_j).collect();
-        let max_yield = max_of(yields.iter().copied()).max(0.001);
-        canvas.text(r.x + 1, yield_y, "YIELD", TEXT_DIM, CARD);
-        let width = chart_w.saturating_sub(7);
-        let start = yields.len().saturating_sub(width);
-        for (i, value) in yields[start..].iter().enumerate() {
-            let idx = ((value / max_yield).clamp(0.0, 1.0) * 8.0).round() as usize;
-            canvas.put(r.x + 8 + i, yield_y, EIGHTHS[idx.max(1)], GREEN, CARD);
+    if heat_y < r.bottom() - 1 {
+        let heat: Vec<f32> = points.iter().map(|p| p.thermal_pct).collect();
+        canvas.text(r.x + 1, heat_y, "HEAT", TEXT_DIM, CARD);
+        let heat_w = chart_w.saturating_sub(6);
+        let start = heat.len().saturating_sub(heat_w);
+        for (i, value) in heat[start..].iter().enumerate() {
+            let color = rgb_color(heat_readout_color(*value));
+            let idx = ((value.clamp(0.0, 125.0) / 125.0) * 8.0).round() as usize;
+            canvas.put(r.x + 7 + i, heat_y, EIGHTHS[idx.min(8)], color, CARD);
         }
     }
 }
@@ -1489,7 +1832,7 @@ fn recent_columns(width: usize) -> Vec<(&'static str, usize)> {
     // Always: ID, TIME, STATE and a flexible MODEL. Optional columns appear
     // in v0.9.1 order as the pane widens; when the fixed part crowds MODEL,
     // the lowest-priority optionals drop first.
-    let specs: [(&str, usize, usize); 12] = [
+    let specs: [(&str, usize, usize); 11] = [
         ("ID", 5, 0),
         ("TIME", 8, 0),
         ("MODEL", 0, 0),
@@ -1499,8 +1842,7 @@ fn recent_columns(width: usize) -> Vec<(&'static str, usize)> {
         ("NEW", 5, 92),
         ("OUT", 5, 58),
         ("t/s", 6, 66),
-        ("YIELD", 6, 108),
-        ("DUR", 6, 116),
+        ("DUR", 6, 108),
         ("MIX", 6, 74),
     ];
     let mut included: Vec<(&'static str, usize, usize)> = specs
@@ -1583,7 +1925,6 @@ fn draw_recent_row(
                 },
                 CRIMSON,
             ),
-            "YIELD" => (fmt_float(row.yield_tok_j), GREEN),
             "DUR" => (row.dur.clone(), TEXT_DIM),
             _ => (String::new(), TEXT_DIM),
         };
@@ -1819,21 +2160,6 @@ fn fmt_ms(value: Option<f32>) -> String {
 fn fmt_pct(value: Option<f32>) -> String {
     match value {
         Some(value) if value.is_finite() => format!("{value:.0}%"),
-        _ => "--".to_string(),
-    }
-}
-
-fn fmt_float(value: Option<f32>) -> String {
-    match value {
-        Some(value) if value.is_finite() => {
-            if value >= 100.0 {
-                format!("{value:.0}")
-            } else if value >= 10.0 {
-                format!("{value:.1}")
-            } else {
-                format!("{value:.2}")
-            }
-        }
         _ => "--".to_string(),
     }
 }
