@@ -13,6 +13,8 @@ use crate::screen::AttrLayout;
 pub struct Options {
     /// Virtual terminal number. Ignored for the vcsa path when [`Self::device`] is set.
     pub vt: u8,
+    /// `--vt` was passed: that selects the vcsa source (see [`source_kind`]).
+    pub vt_explicit: bool,
     /// Explicit vcsa path. `vcs` and `vcsu` are the sibling names when the file starts with `vcsa`.
     pub device: Option<PathBuf>,
     /// Frames per second, `1..=20`.
@@ -35,11 +37,16 @@ pub struct Options {
     /// unreadable console source shows a status line and retries instead of
     /// exiting (#104).
     pub kiosk: bool,
-    /// `--source`. `None`: `--grid` implies grid, else `LLAMA_VIEW_SOURCE`,
-    /// else `vcsa` (see [`source_kind`]).
+    /// `--source`. `None`: `--snapshot`/`--dash` or `--grid` imply a kind,
+    /// else `--device`/`--vt`, else `LLAMA_VIEW_SOURCE`, else `dash` (see
+    /// [`source_kind`]).
     pub source: Option<SourceKind>,
     /// `--grid`: the grid file (#107). `None`: [`DEFAULT_GRID_PATH`].
     pub grid: Option<PathBuf>,
+    /// `--snapshot PATH`: the snapshot for the dash source. Implies `dash`.
+    pub snapshot: Option<PathBuf>,
+    /// `--dash PATH`: the dashboard telemetry for the dash source. Implies `dash`.
+    pub dash: Option<PathBuf>,
     /// `--segments`: the terminal's font draws the gauge segment U+E584
     /// (#165), so grid cells keep it. Off: they show `▄`.
     pub segments: bool,
@@ -49,19 +56,33 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SourceKind {
     /// `/dev/vcsaN`: what the console shows, limited to its font.
-    #[default]
     Vcsa,
     /// llama-watch's grid file (#107): the original characters, exact RGB.
     Grid,
+    /// llama-watch's snapshot and dash telemetry: the native five-zone
+    /// terminal dashboard. The default, so `ssh -t host llama-view` needs no
+    /// flags.
+    #[default]
+    Dash,
 }
 
 impl SourceKind {
-    /// `vcsa` or `grid`.
+    /// `dash`, `vcsa` or `grid`.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
+            "dash" => Some(Self::Dash),
             "vcsa" => Some(Self::Vcsa),
             "grid" => Some(Self::Grid),
             _ => None,
+        }
+    }
+
+    /// The name `--source` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dash => "dash",
+            Self::Vcsa => "vcsa",
+            Self::Grid => "grid",
         }
     }
 }
@@ -69,9 +90,10 @@ impl SourceKind {
 /// Where llama-watch's `[grid]` writes unless `path` says otherwise.
 pub const DEFAULT_GRID_PATH: &str = "/run/llama-watch-grid/grid";
 
-/// Resolve the source: `--source`, else `grid` when `--grid` was given, else
-/// `LLAMA_VIEW_SOURCE`, else `vcsa`. An unknown value in the variable is an
-/// error, like in the flag.
+/// Resolve the source: explicit `--source`; else `--snapshot`/`--dash`;
+/// else `--grid`; else `--device` or `--vt`; else `LLAMA_VIEW_SOURCE`; else
+/// `dash` (the zero-friction five-zone dashboard). An unknown value in the
+/// variable is an error, like in the flag.
 pub fn source_kind<F>(opts: &Options, env: F) -> Result<SourceKind, CliError>
 where
     F: Fn(&str) -> Option<String>,
@@ -79,14 +101,22 @@ where
     if let Some(kind) = opts.source {
         return Ok(kind);
     }
+    if opts.snapshot.is_some() || opts.dash.is_some() {
+        return Ok(SourceKind::Dash);
+    }
     if opts.grid.is_some() {
         return Ok(SourceKind::Grid);
     }
+    if opts.device.is_some() || opts.vt_explicit {
+        return Ok(SourceKind::Vcsa);
+    }
     match env("LLAMA_VIEW_SOURCE") {
         Some(text) => SourceKind::parse(&text).ok_or_else(|| {
-            CliError::Message(format!("LLAMA_VIEW_SOURCE={text} is not vcsa or grid"))
+            CliError::Message(format!(
+                "LLAMA_VIEW_SOURCE={text} is not dash, vcsa or grid"
+            ))
         }),
-        None => Ok(SourceKind::Vcsa),
+        None => Ok(SourceKind::Dash),
     }
 }
 
@@ -103,6 +133,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             vt: 11,
+            vt_explicit: false,
             device: None,
             fps: 10,
             offset_x: 0,
@@ -116,6 +147,8 @@ impl Default for Options {
             kiosk: false,
             source: None,
             grid: None,
+            snapshot: None,
+            dash: None,
             segments: false,
         }
     }
@@ -129,21 +162,29 @@ pub enum CliError {
 }
 
 pub const HELP: &str = "\
-llama-view — read-only mirror of a Linux virtual console
+llama-view — native five-zone terminal dashboard (read-only)
 
 Keys: q or Ctrl-C quits and restores the terminal.
 
-  --source KIND   vcsa (default) or grid; env LLAMA_VIEW_SOURCE
+  --source KIND   dash (default), vcsa or grid; env LLAMA_VIEW_SOURCE
+                  dash: llama-watch's snapshot.json and dash.json, drawn as a
+                  native five-zone terminal dashboard (SPEED, EFFORT, YIELD,
+                  MODELS, HARDWARE, TIMELINE, RECENT)
                   vcsa: read /dev/vcsaN, limited to tty11's font
                   grid: read the file llama-watch writes with `[grid] enabled`
                   (#107): the original characters (any single-width Unicode)
                   and exact RGB, for a userspace console such as kmscon
+  --snapshot PATH snapshot.json for the dash source, overriding the default
+                  search (/run/llama-watch-grid then /run/llama-watch);
+                  implies --source dash
+  --dash PATH     dash.json for the dash source, same default search;
+                  implies --source dash
   --grid PATH     the grid file (default /run/llama-watch-grid/grid); implies
                   --source grid. The account must be in group llama-view. The
                   file holds the same text tty11 shows. A file with no update
                   for over 5 s is stale: an error, or under --kiosk the status
                   line \"no update for N s\"
-  --vt N          console number (default 11, range 0..=63)
+  --vt N          console number (default 11, range 0..=63); implies vcsa
   --device PATH   vcsa path for tests; vcs and vcsu are sibling names
   --fps N         poll rate (default 10, range 1..=20)
   --offset-x N    pan the view right, in columns
@@ -191,7 +232,7 @@ terminal back.
 Kiosk mode (--kiosk): stdin HUP/EOF, or a terminal write failure (the
 console is gone), exits 0 instead of 1 — a supervisor such as kmscon
 respawns it. Usage errors still exit 2. Outside --kiosk, q/Q/Ctrl-C/Ctrl-\\
-quit with exit 0; any vcsa or grid open, read or decode error exits 1.
+quit with exit 0; any dash, vcsa or grid open, read or decode error exits 1.
 ";
 
 /// `--tmux-window-name` or `LLAMA_VIEW_TMUX_WINDOW` (`1`, `yes`, `true`,
@@ -276,16 +317,25 @@ where
             "--source" => {
                 let value = need(&mut args, "--source")?;
                 opts.source = Some(SourceKind::parse(&value).ok_or_else(|| {
-                    CliError::Message(format!("--source {value} is not vcsa or grid"))
+                    CliError::Message(format!("--source {value} is not dash, vcsa or grid"))
                 })?);
             }
             "--grid" => {
                 let value = need(&mut args, "--grid")?;
                 opts.grid = Some(PathBuf::from(value));
             }
+            "--snapshot" => {
+                let value = need(&mut args, "--snapshot")?;
+                opts.snapshot = Some(PathBuf::from(value));
+            }
+            "--dash" => {
+                let value = need(&mut args, "--dash")?;
+                opts.dash = Some(PathBuf::from(value));
+            }
             "--vt" => {
                 let value = need(&mut args, "--vt")?;
                 opts.vt = parse_vt(&value)?;
+                opts.vt_explicit = true;
             }
             "--device" => {
                 let value = need(&mut args, "--device")?;
@@ -345,10 +395,40 @@ where
             }
         }
     }
-    if opts.grid.is_some() && opts.source == Some(SourceKind::Vcsa) {
+    if opts.grid.is_some()
+        && let Some(kind) = opts.source.filter(|kind| *kind != SourceKind::Grid)
+    {
+        return Err(CliError::Message(format!(
+            "--grid needs --source grid, not --source {}",
+            kind.name()
+        )));
+    }
+    if (opts.snapshot.is_some() || opts.dash.is_some())
+        && let Some(kind) = opts
+            .source
+            .filter(|kind| matches!(kind, SourceKind::Vcsa | SourceKind::Grid))
+    {
+        return Err(CliError::Message(format!(
+            "--snapshot and --dash need --source dash, not --source {}",
+            kind.name()
+        )));
+    }
+    if (opts.snapshot.is_some() || opts.dash.is_some()) && opts.grid.is_some() {
         return Err(CliError::Message(
-            "--grid needs --source grid, not --source vcsa".to_string(),
+            "--snapshot and --dash cannot be combined with --grid".to_string(),
         ));
+    }
+    if (opts.snapshot.is_some() || opts.dash.is_some())
+        && (opts.vt_explicit || opts.device.is_some())
+    {
+        let flag = if opts.device.is_some() {
+            "--device"
+        } else {
+            "--vt"
+        };
+        return Err(CliError::Message(format!(
+            "--snapshot and --dash cannot be combined with {flag}"
+        )));
     }
     Ok(opts)
 }

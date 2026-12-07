@@ -1361,3 +1361,71 @@ fn publish_dash_writes_validated_dash_json() {
     assert_eq!(parsed.lanes[0].slots[0].id, "s0");
     assert!(log.lines().is_empty(), "successful publish logs nothing");
 }
+
+#[test]
+fn view_dir_mirrors_snapshot_and_dash_without_touching_the_primary() {
+    let dir = scratch("mirror-primary");
+    let view = scratch("mirror-view");
+    let log = Capture::default();
+    let mut publisher = Publisher::open(&dir, log.clone()).expect("open publisher");
+    publisher.with_view_dir(&view);
+
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_millis(1_790_200_000_000);
+    publisher
+        .publish(&idle(wall), &idle_view())
+        .expect("publish");
+
+    let dash = llama_core::dash::DashState {
+        host_name: "NODE".into(),
+        clock: "2026-12-07 00:00:00".into(),
+        state: "ready".into(),
+        ..Default::default()
+    };
+    publisher.publish_dash(&dash).expect("dash publish");
+
+    for name in ["snapshot.json", "dash.json"] {
+        let primary = std::fs::read(dir.join(name)).expect("primary bytes");
+        let mirrored = std::fs::read(view.join(name)).expect("mirror bytes");
+        assert_eq!(
+            primary, mirrored,
+            "{name} is the exact same validated bytes"
+        );
+        assert_eq!(mode_bits(&view.join(name)), 0o640, "{name} mode");
+        assert!(
+            !view.join(format!("{name}.tmp")).exists(),
+            "{name} tmp gone"
+        );
+    }
+    let mirrored_snap =
+        wire::parse_validated(&std::fs::read(view.join("snapshot.json")).expect("snap"))
+            .expect("mirrored snapshot validates");
+    assert_eq!(mirrored_snap.schema, wire::SCHEMA);
+    let mirrored_dash =
+        llama_core::dash::parse_validated(&std::fs::read(view.join("dash.json")).expect("dash"))
+            .expect("mirrored dash validates");
+    assert_eq!(mirrored_dash.host_name, "NODE");
+    assert!(
+        log.lines().is_empty(),
+        "a clean mirror logs nothing: {:?}",
+        log.lines()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&view);
+}
+
+#[test]
+fn a_missing_view_dir_leaves_the_primary_publishing() {
+    let dir = scratch("mirror-absent-primary");
+    let log = Capture::default();
+    let mut publisher = Publisher::open(&dir, log.clone()).expect("open publisher");
+    let absent = dir.join("not-a-directory");
+    publisher.with_view_dir(&absent);
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_millis(1_790_200_000_000);
+    publisher
+        .publish(&idle(wall), &idle_view())
+        .expect("primary still publishes");
+    assert!(!log.lines().iter().any(|line| line.contains("view mirror")));
+    assert!(dir.join("snapshot.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
