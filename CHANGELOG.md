@@ -6,6 +6,14 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.9.1 — 2026-12-06
+
+Minimal 1-2 word dashboard labels across `llama-screen`, continuous 4.5:1 contrast across the heat readout ramp, ASCII telemetry separators, and idle status badge fix.
+
+### Changed
+
+- `llama-screen`: dashboard prose trimmed to one- and two-word labels (`HEAT`, `MODELS`, `HARDWARE`, `TIMELINE`, `RECENT`) with a legible heat readout, and `llama-watch` no longer reports `crunching` from a held historical write rate (`last` or finished `~tokens/dur` fallback), so an idle host with loaded models reads `ready`.
+
 ## 0.9.0 — 2026-12-06
 
 Pure-CPU 1080p telemetry pixel dashboard (`llama-screen`), calibrated Thermal Strain and Compute Effort, content-free dashboard telemetry (`dash.json`), `llama-cast` raw frame streaming, `llama-light` thermal/effort metrics, and content-free `show_text = false` default.

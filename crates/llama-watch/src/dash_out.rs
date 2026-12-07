@@ -123,8 +123,13 @@ pub fn build(
 
     // Effective throughput fallback: if live gen_tps is absent or zero while recent
     // finished requests came in within the last few seconds from an OpenAI-compatible
-    // backend lacking split timings, estimate output_tok / duration_s.
-    let (write_tps, write_src) = resolve_write_rate(model);
+    // backend lacking split timings, estimate output_tok / duration_s. `is_live`
+    // distinguishes a rate the host is producing now from history (`last`, `~…`).
+    let WriteRate {
+        tps: write_tps,
+        src: write_src,
+        is_live: write_is_live,
+    } = resolve_write_rate(model);
     let (read_tps, read_src) = resolve_read_rate(model);
 
     // Compute live energy yield (tok/J = tok/s / W).
@@ -243,27 +248,17 @@ pub fn build(
         .unwrap_or_else(|| lanes.iter().map(|l| l.queued).sum::<u32>());
     let prefilling = model.rate_lines.prefilling.unwrap_or(0);
 
-    let state_word = if model.model_loading {
-        "starting"
-    } else if matches!(model.state, WatchState::AiDown) {
-        "ai_down"
-    } else if matches!(model.state, WatchState::NoLlama) {
-        "no_llama"
-    } else if matches!(model.state, WatchState::Generating)
-        || running > 0
-        || write_tps.is_some_and(|v| v > 1.0)
-        || sample.effort.effort_pct.is_some_and(|e| e >= 50.0)
-    {
-        if lanes.iter().filter(|l| l.active).count() >= 2 {
-            "full_house"
-        } else {
-            "crunching"
-        }
-    } else if !llama.models.is_empty() {
-        "ready"
-    } else {
-        "idle"
-    };
+    let state_word = resolve_state_word(&StateFacts {
+        model_loading: model.model_loading,
+        watch_state: model.state,
+        running,
+        prefilling,
+        write_tps,
+        write_is_live,
+        effort_pct: sample.effort.effort_pct,
+        active_lanes: lanes.iter().filter(|l| l.active).count(),
+        has_models: !llama.models.is_empty(),
+    });
 
     DashState {
         schema: DASH_SCHEMA,
@@ -312,6 +307,58 @@ pub fn build(
     }
 }
 
+/// Effective write rate with its provenance and whether it is live.
+struct WriteRate {
+    tps: Option<f32>,
+    src: String,
+    /// True only when this rate was measured while the host was generating.
+    is_live: bool,
+}
+
+/// Facts the top-bar state word is decided from.
+struct StateFacts {
+    model_loading: bool,
+    watch_state: WatchState,
+    running: u32,
+    prefilling: u32,
+    write_tps: Option<f32>,
+    write_is_live: bool,
+    effort_pct: Option<f32>,
+    active_lanes: usize,
+    has_models: bool,
+}
+
+/// Resolve the top-bar state word. A rate carried over from a finished
+/// request (`~tokens/dur`, `last`) is history, so an idle host with models
+/// loaded reports `ready` rather than `crunching`.
+fn resolve_state_word(f: &StateFacts) -> &'static str {
+    if f.model_loading {
+        return "starting";
+    }
+    if matches!(f.watch_state, WatchState::AiDown) {
+        return "ai_down";
+    }
+    if matches!(f.watch_state, WatchState::NoLlama) {
+        return "no_llama";
+    }
+    let crunching = matches!(f.watch_state, WatchState::Generating)
+        || f.running > 0
+        || f.prefilling > 0
+        || (f.write_is_live && f.write_tps.is_some_and(|v| v > 1.0))
+        || f.effort_pct.is_some_and(|e| e >= 50.0);
+    if crunching {
+        if f.active_lanes >= 2 {
+            "full_house"
+        } else {
+            "crunching"
+        }
+    } else if f.has_models {
+        "ready"
+    } else {
+        "idle"
+    }
+}
+
 fn parse_dur_seconds(dur: &str) -> Option<f64> {
     let trimmed = dur.trim().trim_end_matches('~');
     if let Some(ms) = trimmed.strip_suffix("ms") {
@@ -328,38 +375,60 @@ fn parse_dur_seconds(dur: &str) -> Option<f64> {
     None
 }
 
-fn resolve_write_rate(model: &TtyModel) -> (Option<f32>, String) {
+// Resolve the write rate with provenance. Only a rate measured during live
+// generation (`gen_tps` or a live request) is marked `is_live`; a finished
+// row's tokens/duration estimate and `gen_last` are history.
+fn resolve_write_rate(model: &TtyModel) -> WriteRate {
     if let Some(rate) = model.gen_tps.filter(|v| v.is_finite() && *v > 0.0) {
-        return (Some(rate as f32), "live".into());
+        return WriteRate {
+            tps: Some(rate as f32),
+            src: "live".into(),
+            is_live: true,
+        };
     }
     // Check if the newest finished/live request has output tokens + duration (OpenAI fallback).
     if let Some(req) = model.requests.first() {
         if let Some(rate) = req.gen_tps.filter(|v| v.is_finite() && *v > 0.0) {
-            return (
-                Some(rate as f32),
-                if req.live {
+            return WriteRate {
+                tps: Some(rate as f32),
+                src: if req.live {
                     "live".into()
                 } else {
                     "last".into()
                 },
-            );
+                is_live: req.live,
+            };
         }
         if req.output_tok > 0
             && let Some(dur_s) = parse_dur_seconds(&req.dur).filter(|s| *s >= 0.05)
         {
             let eff = (req.output_tok as f64 / dur_s) as f32;
             let label = format!(
-                "eff (~{}/{})",
+                "~{}/{}",
                 compact_count(req.output_tok),
                 req.dur.trim_end_matches('~')
             );
-            return (Some(eff), label);
+            return WriteRate {
+                tps: Some(eff),
+                src: label,
+                // A finished row's estimate is history; only an in-flight
+                // request (`req.live`) counts as live activity.
+                is_live: req.live,
+            };
         }
     }
     if let Some(last) = model.gen_last.filter(|v| v.is_finite() && *v > 0.0) {
-        return (Some(last as f32), "last".into());
+        return WriteRate {
+            tps: Some(last as f32),
+            src: "last".into(),
+            is_live: false,
+        };
     }
-    (None, "idle".into())
+    WriteRate {
+        tps: None,
+        src: "idle".into(),
+        is_live: false,
+    }
 }
 
 fn resolve_read_rate(model: &TtyModel) -> (Option<f32>, String) {
@@ -381,7 +450,7 @@ fn resolve_read_rate(model: &TtyModel) -> (Option<f32>, String) {
         if new_tok > 0
             && let Some(dur_s) = parse_dur_seconds(&req.dur).filter(|s| *s >= 0.05)
         {
-            return (Some((new_tok as f64 / dur_s) as f32), "new eff".into());
+            return (Some((new_tok as f64 / dur_s) as f32), "est".into());
         }
     }
     if let Some(last) = model.prompt_last.filter(|v| v.is_finite() && *v > 0.0) {
@@ -430,9 +499,9 @@ fn build_spec_summary(llama: &LlamaView) -> String {
         }
     }
     if parts.is_empty() {
-        "Speculative decode: inactive or unreported".into()
+        String::new()
     } else {
-        parts.join(" · ")
+        parts.join(" | ")
     }
 }
 
@@ -639,7 +708,7 @@ fn build_lanes(
                     "ready".into()
                 }
             } else {
-                parts.join(" · ")
+                parts.join(" | ")
             }
         } else if active {
             "active".into()
@@ -654,7 +723,7 @@ fn build_lanes(
             active,
             gpu_tag: sanitize(&gpu_tag, 28),
             vram_gb,
-            specs: sanitize(&spec_bits.join(" · "), 120),
+            specs: sanitize(&spec_bits.join(" | "), 120),
             running,
             queued,
             kv_pct,
@@ -728,5 +797,64 @@ fn compact_count(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1000.0)
     } else {
         n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle_facts(
+        write: &WriteRate,
+        running: u32,
+        prefilling: u32,
+        effort: Option<f32>,
+    ) -> StateFacts {
+        StateFacts {
+            model_loading: false,
+            watch_state: WatchState::Ready,
+            running,
+            prefilling,
+            write_tps: write.tps,
+            write_is_live: write.is_live,
+            effort_pct: effort,
+            active_lanes: 0,
+            has_models: true,
+        }
+    }
+
+    #[test]
+    fn finished_openai_fallback_reports_ready() {
+        // A finished row's `~tokens/dur` estimate is history, not activity.
+        let write = WriteRate {
+            tps: Some(446.0),
+            src: "~3.3k/7.4s".into(),
+            is_live: false,
+        };
+        assert!(!write.is_live);
+        let facts = idle_facts(&write, 0, 0, Some(4.0));
+        assert_eq!(resolve_state_word(&facts), "ready");
+    }
+
+    #[test]
+    fn active_prefill_reports_crunching() {
+        let write = WriteRate {
+            tps: None,
+            src: "idle".into(),
+            is_live: false,
+        };
+        let facts = idle_facts(&write, 0, 1, Some(4.0));
+        assert_eq!(resolve_state_word(&facts), "crunching");
+    }
+
+    #[test]
+    fn live_streaming_rate_reports_crunching() {
+        let write = WriteRate {
+            tps: Some(100.0),
+            src: "live".into(),
+            is_live: true,
+        };
+        let facts = idle_facts(&write, 0, 0, Some(4.0));
+        assert_eq!(resolve_state_word(&facts), "crunching");
     }
 }

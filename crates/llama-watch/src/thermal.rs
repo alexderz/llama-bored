@@ -302,36 +302,29 @@ pub fn roofline_summary(
             let w_str = gpu
                 .extra
                 .power_mw
-                .map(|mw| format!(" @ {}W", (mw + 500) / 1000))
+                .map(|mw| format!(" {}W", (mw + 500) / 1000))
                 .unwrap_or_default();
-            let sm = gpu.util_pct.map(|v| v.round() as i32).unwrap_or(0);
-            let mem = gpu.mem_util_pct.map(|v| v.round() as i32);
-            let rates = match mem {
-                Some(m) => format!(" (SM {sm}% · MEM {m}%)"),
-                None => format!(" (SM {sm}%)"),
-            };
-            active_parts.push(format!("{lbl} {badge}{w_str}{rates}"));
+            active_parts.push(format!("{lbl} {badge}{w_str}"));
         }
     }
 
     if active_parts.is_empty() {
-        let cool = coolant_c
-            .map(|c| format!(", coolant {c:.1}C"))
-            .unwrap_or_default();
-        return format!("IDLE — models warm in VRAM{cool}");
+        return coolant_c
+            .map(|c| format!("IDLE - {c:.1}C"))
+            .unwrap_or_else(|| "IDLE".into());
     }
 
     let mut line = active_parts.join(" | ");
     if let Some(psi) = io_psi
         && psi >= 10.0
     {
-        line.push_str(&format!(" · IO PSI {psi:.1}%"));
+        line.push_str(&format!(" | IO PSI {psi:.1}%"));
     }
     if let (Some(tp), Some(src)) = (thermal.thermal_pct, thermal.thermal_source.as_deref())
         && tp >= 105.0
         && !line.contains(src)
     {
-        line.push_str(&format!(" · HOT {src}"));
+        line.push_str(&format!(" | HOT {src}"));
     }
     line.chars().take(124).collect()
 }
