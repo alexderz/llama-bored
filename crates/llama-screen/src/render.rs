@@ -170,7 +170,8 @@ fn draw_top_bar(
     let n_gpus = snap
         .map(|s| s.gpus.len().max(usize::from(s.host.gpu_c.is_some())))
         .unwrap_or(0);
-    let summary = format!("{n_models} MODELS · {n_gpus} GPUs");
+    let model_word = if n_models == 1 { "MODEL" } else { "MODELS" };
+    let summary = format!("{n_models} {model_word} · {n_gpus} GPUs");
     fonts.draw_text(
         pixmap,
         Face::MonoBold,
@@ -195,22 +196,21 @@ fn draw_top_bar(
         );
     }
 
-    // Center: Thermal Aura bar (matches physical Aura LED strip stops!)
+    // Center: Heat bar (matches physical Aura LED strip stops!)
     let thermal_pct = snap.and_then(|s| s.host.thermal_pct).unwrap_or(0.0);
     let thermal_src = snap
         .and_then(|s| s.host.thermal_source.as_deref())
         .unwrap_or("--");
-    let aura_x = x + w * 0.43;
-    fonts.draw_text(
+    let bar_x = x + w * 0.43 + 114.0;
+    fonts.draw_text_right(
         pixmap,
         Face::MonoBold,
         13.0,
-        aura_x,
+        bar_x - 14.0,
         base_y - 1.0,
-        "THERMAL AURA",
+        "HEAT",
         TEXT_MUTED,
     );
-    let bar_x = aura_x + 114.0;
     draw_seg_bar(
         pixmap,
         bar_x,
@@ -223,15 +223,26 @@ fn draw_top_bar(
         None,
         true,
     );
-    let aura_lbl = format!("{:.0}% · {thermal_src}", thermal_pct);
+    let pct_lbl = format!("{thermal_pct:.0}%");
     fonts.draw_text(
         pixmap,
         Face::MonoBold,
         14.0,
         bar_x + 190.0,
         base_y - 1.0,
-        &aura_lbl,
-        aura_color(thermal_pct),
+        &pct_lbl,
+        heat_readout_color(thermal_pct),
+    );
+    let pct_w = fonts.measure(Face::MonoBold, 14.0, &pct_lbl);
+    let src_lbl = format!(" · {thermal_src}");
+    fonts.draw_text(
+        pixmap,
+        Face::MonoBold,
+        14.0,
+        bar_x + 190.0 + pct_w,
+        base_y - 1.0,
+        &src_lbl,
+        TEXT_MAIN,
     );
 
     // Right: Coolant + Uptime + Clock
@@ -302,17 +313,7 @@ fn draw_speed_card(
     h: f32,
     dash: Option<&DashState>,
 ) {
-    draw_card_shell(
-        pixmap,
-        fonts,
-        x,
-        y,
-        w,
-        h,
-        "SPEED · VELOCITY & LATENCY",
-        "effective + split rates",
-        TEXT_DIM,
-    );
+    draw_card_shell(pixmap, fonts, x, y, w, h, "SPEED", "", TEXT_DIM);
     let inner_x = x + 14.0;
     let half_w = (w - 42.0) / 2.0;
 
@@ -335,7 +336,7 @@ fn draw_speed_card(
         12.5,
         inner_x,
         y + 52.0,
-        "WRITE (DECODE)",
+        "WRITE",
         TEXT_MUTED,
     );
     fonts.draw_text_right(
@@ -392,7 +393,7 @@ fn draw_speed_card(
         12.5,
         rx,
         y + 52.0,
-        "READ (PREFILL)",
+        "READ",
         TEXT_MUTED,
     );
     fonts.draw_text_right(pixmap, Face::Mono, 12.0, rx + half_w, y + 52.0, r_src, CYAN);
@@ -430,20 +431,11 @@ fn draw_speed_card(
     if let Some(d) = dash {
         let conc = if d.speed.running >= 2 {
             let each = w_tps.map(|t| t / d.speed.running as f32).unwrap_or(0.0);
-            format!(
-                "×{} streams · ~{:.0} each{}",
-                d.speed.running,
-                each,
-                if d.speed.queued > 0 {
-                    format!(" · +{} q", d.speed.queued)
-                } else {
-                    String::new()
-                }
-            )
+            format!("{} active · ~{each:.0} t/s", d.speed.running)
         } else if d.speed.running == 1 {
-            format!("1 stream · {} tok/s", w_val)
+            format!("1 active · {w_val} t/s")
         } else {
-            "0 active streams".into()
+            "0 active".into()
         };
         fonts.draw_text_fit(
             pixmap,
@@ -477,18 +469,20 @@ fn draw_speed_card(
             TEXT_MUTED,
         );
 
-        fonts.draw_text_fit(
-            pixmap,
-            Face::Mono,
-            13.0,
-            inner_x,
-            y + 186.0,
-            w * 0.56,
-            &d.speed.spec_summary,
-            GREEN_HI,
-        );
+        if !d.speed.spec_summary.is_empty() {
+            fonts.draw_text_fit(
+                pixmap,
+                Face::Mono,
+                13.0,
+                inner_x,
+                y + 186.0,
+                w * 0.56,
+                &d.speed.spec_summary,
+                GREEN_HI,
+            );
+        }
         if let Some(ctx_v) = d.speed.ctx_scanned_tps {
-            let cs = format!("Ctx scan: {}/s", compact_num(ctx_v as u64));
+            let cs = format!("Scan {}/s", compact_num(ctx_v as u64));
             fonts.draw_text_right(
                 pixmap,
                 Face::Mono,
@@ -513,18 +507,8 @@ fn draw_effort_card(
     snap: Option<&WireSnapshot>,
     led_feed_label: &str,
 ) {
-    let badge = format!("LED FEED: {led_feed_label}");
-    draw_card_shell(
-        pixmap,
-        fonts,
-        x,
-        y,
-        w,
-        h,
-        "EFFORT · HEAT, SILICON & COOLING",
-        &badge,
-        ORANGE,
-    );
+    let badge = format!("LED: {led_feed_label}");
+    draw_card_shell(pixmap, fonts, x, y, w, h, "EFFORT", &badge, ORANGE);
 
     let inner_x = x + 14.0;
     let box_w = (w - 38.0) / 2.0;
@@ -546,7 +530,7 @@ fn draw_effort_card(
         12.0,
         inner_x + 10.0,
         box_y + 18.0,
-        "THERMAL STRAIN",
+        "THERMAL",
         TEXT_MUTED,
     );
     fonts.draw_text_right(
@@ -594,7 +578,7 @@ fn draw_effort_card(
         12.0,
         bx2 + 10.0,
         box_y + 18.0,
-        "COMPUTE EFFORT",
+        "LOAD",
         TEXT_MUTED,
     );
     fonts.draw_text_right(
@@ -713,17 +697,7 @@ fn draw_yield_card(
     snap: Option<&WireSnapshot>,
     dash: Option<&DashState>,
 ) {
-    draw_card_shell(
-        pixmap,
-        fonts,
-        x,
-        y,
-        w,
-        h,
-        "YIELD · OUTCOME PER EFFORT",
-        "rolling + session",
-        TEXT_DIM,
-    );
+    draw_card_shell(pixmap, fonts, x, y, w, h, "YIELD", "", TEXT_DIM);
 
     let inner_x = x + 14.0;
     let box_w = (w - 38.0) / 2.0;
@@ -746,7 +720,7 @@ fn draw_yield_card(
         12.0,
         inner_x + 10.0,
         box_y + 18.0,
-        "OUT / JOULE",
+        "TOK / J",
         TEXT_MUTED,
     );
     fonts.draw_text_right(
@@ -813,7 +787,7 @@ fn draw_yield_card(
         12.0,
         bx2 + 10.0,
         box_y + 18.0,
-        "CACHE LEVERAGE",
+        "CACHE",
         TEXT_MUTED,
     );
     fonts.draw_text_right(
@@ -866,7 +840,7 @@ fn draw_yield_card(
     let roof = dash
         .map(|d| d.yield_stats.roofline.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Waiting for telemetry");
+        .unwrap_or("NO DATA");
     fonts.draw_text_fit(
         pixmap,
         Face::Mono,
@@ -893,11 +867,11 @@ fn draw_yield_card(
         let kwh = d.yield_stats.session_energy_wh / 1000.0;
         let out_m = d.yield_stats.session_out_tokens as f64 / 1_000_000.0;
         let per_kwh = if kwh > 0.001 {
-            format!(" · {:.2}M out/kWh", out_m / kwh)
+            format!(" · {:.2}M/kWh", out_m / kwh)
         } else {
             String::new()
         };
-        let sess = format!("{out_m:.2}M out · {kwh:.2} kWh{per_kwh}");
+        let sess = format!("{out_m:.2}M · {kwh:.2} kWh{per_kwh}");
         fonts.draw_text_right(
             pixmap,
             Face::Mono,
@@ -909,7 +883,7 @@ fn draw_yield_card(
         );
     } else if let Some(s) = snap {
         let out_m = s.tokens.decoded_total.unwrap_or(0) as f64 / 1_000_000.0;
-        let sess = format!("{out_m:.2}M out");
+        let sess = format!("{out_m:.2}M");
         fonts.draw_text_right(
             pixmap,
             Face::Mono,
@@ -942,10 +916,7 @@ fn draw_middle(
         .map(|d| d.lanes.iter().filter(|l| l.active).count())
         .unwrap_or(0);
     let total_n = dash.map(|d| d.lanes.len()).unwrap_or(0);
-    let lanes_note = format!(
-        "{total_n} loaded · {active_n} active · {} resident",
-        total_n.saturating_sub(active_n)
-    );
+    let lanes_note = format!("{total_n} loaded · {active_n} active");
     draw_card_shell(
         pixmap,
         fonts,
@@ -953,7 +924,7 @@ fn draw_middle(
         y,
         left_w,
         h,
-        "MODEL ACTIVITY LANES · NO CONTENT (MULTI-MODEL / MULTI-SLOT)",
+        "MODELS",
         &lanes_note,
         TEXT_DIM,
     );
@@ -966,7 +937,7 @@ fn draw_middle(
                 15.0,
                 x + 20.0,
                 y + 84.0,
-                "No models loaded in VRAM — host idle.",
+                "No models",
                 TEXT_MUTED,
             );
         } else {
@@ -998,15 +969,7 @@ fn draw_middle(
     let rx = x + left_w + gap;
     let caps = snap.map(gpu_caps_summary).unwrap_or_default();
     draw_card_shell(
-        pixmap,
-        fonts,
-        rx,
-        y,
-        right_w,
-        h,
-        "HARDWARE DECK · PER-GPU & HOST",
-        &caps,
-        TEXT_DIM,
+        pixmap, fonts, rx, y, right_w, h, "HARDWARE", &caps, TEXT_DIM,
     );
 
     let inner_x = rx + 14.0;
@@ -1502,17 +1465,7 @@ fn draw_timeline(
     h: f32,
     dash: Option<&DashState>,
 ) {
-    draw_card_shell(
-        pixmap,
-        fonts,
-        x,
-        y,
-        w,
-        h,
-        "TIMELINE · WRITE ↑ · READ ↓ · THERMAL STRAIN OVERLAY (2s/col, now at left)",
-        "",
-        TEXT_DIM,
-    );
+    draw_card_shell(pixmap, fonts, x, y, w, h, "TIMELINE", "", TEXT_DIM);
     draw_legend_right(
         pixmap,
         fonts,
@@ -1521,8 +1474,8 @@ fn draw_timeline(
         &[
             (CRIMSON, "WRITE"),
             (CYAN, "READ"),
-            (GOLD, "THERMAL STRAIN %"),
-            (GREEN, "YIELD STRIP"),
+            (GOLD, "HEAT"),
+            (GREEN, "YIELD"),
         ],
     );
 
@@ -1698,23 +1651,13 @@ fn draw_recent(
     h: f32,
     dash: Option<&DashState>,
 ) {
-    draw_card_shell(
-        pixmap,
-        fonts,
-        x,
-        y,
-        w,
-        h,
-        "RECENT REQUESTS · ACTIVITY & YIELD LEDGER (NO TEXT)",
-        "",
-        TEXT_DIM,
-    );
+    draw_card_shell(pixmap, fonts, x, y, w, h, "RECENT", "", TEXT_DIM);
     draw_legend_right(
         pixmap,
         fonts,
         x + w - 14.0,
         y + 22.0,
-        &[(hex(0x2648F0), "cached"), (SKY, "new"), (GOLD, "out")],
+        &[(hex(0x2648F0), "cache"), (SKY, "new"), (GOLD, "out")],
     );
 
     // Column X anchors across 1892px width
@@ -1757,15 +1700,7 @@ fn draw_recent(
     );
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_new_r, hy, "NEW", TEXT_DIM);
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_out_r, hy, "OUT", TEXT_DIM);
-    fonts.draw_text_right(
-        pixmap,
-        Face::MonoBold,
-        12.0,
-        c_write_r,
-        hy,
-        "WRITE t/s",
-        TEXT_DIM,
-    );
+    fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_write_r, hy, "t/s", TEXT_DIM);
     fonts.draw_text_right(
         pixmap,
         Face::MonoBold,
@@ -1776,15 +1711,7 @@ fn draw_recent(
         TEXT_DIM,
     );
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_dur_r, hy, "DUR", TEXT_DIM);
-    fonts.draw_text(
-        pixmap,
-        Face::MonoBold,
-        12.0,
-        c_bar,
-        hy,
-        "CONTEXT MIX",
-        TEXT_DIM,
-    );
+    fonts.draw_text(pixmap, Face::MonoBold, 12.0, c_bar, hy, "MIX", TEXT_DIM);
     hline(pixmap, x + 12.0, y + 57.0, w - 24.0, DIVIDER);
 
     let Some(d) = dash else {
@@ -1950,27 +1877,19 @@ fn draw_footer(
             cx += fonts.measure(Face::MonoBold, 12.0, &word) + 16.0;
         }
     } else {
-        fonts.draw_text(
-            pixmap,
-            Face::Mono,
-            12.0,
-            cx,
-            by,
-            "waiting for llama-watch snapshot...",
-            AMBER,
-        );
+        fonts.draw_text(pixmap, Face::Mono, 12.0, cx, by, "No snapshot", AMBER);
     }
 
-    let thermal_str = match (
+    let led_str = match (
         snap.and_then(|s| s.host.thermal_pct),
         snap.and_then(|s| s.host.thermal_source.as_deref()),
     ) {
-        (Some(p), Some(src)) => format!("LED feed: thermal_pct {p:.0}% [{src}]"),
-        _ => "LED feed: --".into(),
+        (Some(p), Some(src)) => format!("LED {p:.0}% {src}"),
+        _ => "LED --".into(),
     };
     let seq = snap.map(|s| s.seq).unwrap_or(0);
     let errs = dash.map(|d| d.health_errors).unwrap_or(0);
-    let right = format!("{thermal_str}  |  snapshot #{seq}  |  errors {errs}");
+    let right = format!("{led_str}  |  #{seq}  |  err {errs}");
     fonts.draw_text_right(
         pixmap,
         Face::Mono,
@@ -2103,7 +2022,7 @@ fn gpu_caps_summary(snap: &WireSnapshot) -> String {
         return snap
             .host
             .gpu_limit_w
-            .map(|l| format!("cap: {l:.0}W"))
+            .map(|l| format!("{l:.0}W"))
             .unwrap_or_default();
     }
     let parts: Vec<String> = snap
@@ -2119,11 +2038,7 @@ fn gpu_caps_summary(snap: &WireSnapshot) -> String {
             Some(format!("{lbl} {lim:.0}W"))
         })
         .collect();
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("caps: {}", parts.join(" · "))
-    }
+    parts.join(" · ")
 }
 
 fn gpu_state_badge(gpu: &GpuWire) -> &'static str {
@@ -2213,6 +2128,67 @@ fn comma_u64(n: u64) -> String {
     out.chars().rev().collect()
 }
 
+/// Minimum WCAG contrast against [`BG_PAGE`] the heat readout must hold.
+const MIN_HEAT_CONTRAST: f32 = 4.5;
+
+/// Linear-light value of one sRGB channel (`0..=255`).
+fn srgb_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// sRGB relative luminance (`0.0..=1.0`) of `c`.
+fn relative_luminance(c: Rgb) -> f32 {
+    0.2126 * srgb_linear(c.r) + 0.7152 * srgb_linear(c.g) + 0.0722 * srgb_linear(c.b)
+}
+
+/// WCAG contrast ratio between two opaque colours (`1.0..=21.0`).
+fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Blend `c` toward white by `t` (`0.0` keeps `c`, `1.0` is white), preserving
+/// the hue of the original ramp while raising its luminance.
+fn blend_toward_white(c: Rgb, t: f32) -> Rgb {
+    let lift = |v: u8| (f32::from(v) + (255.0 - f32::from(v)) * t).round() as u8;
+    Rgb {
+        r: lift(c.r),
+        g: lift(c.g),
+        b: lift(c.b),
+    }
+}
+
+/// Legible readout variant of [`aura_color`]: the physical Aura ramp runs from
+/// deep blue through purple to red, and its cool/mid stops are too dark to read
+/// on the near-black page. Wherever the ramp falls below [`MIN_HEAT_CONTRAST`],
+/// blend it toward white just enough to clear that floor, keeping the hue and
+/// the ramp continuous across the whole `0..=125` range (no cutoff at 50 %).
+fn heat_readout_color(pct: f32) -> Rgb {
+    let c = aura_color(pct);
+    if contrast_ratio(c, BG_PAGE) >= MIN_HEAT_CONTRAST {
+        return c;
+    }
+    // Smallest white blend that clears the floor: luminance rises monotonically
+    // with `t`, so bisect. 16 steps resolve `t` far below one 8-bit step.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if contrast_ratio(blend_toward_white(c, mid), BG_PAGE) >= MIN_HEAT_CONTRAST {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    blend_toward_white(c, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2236,6 +2212,27 @@ mod tests {
             non_bg > 500_000,
             "expected rich rendered frame, got {non_bg} lit pixels"
         );
+    }
+
+    #[test]
+    fn cool_heat_readout_stays_bright() {
+        // Sweep the whole 0..=125 ramp: the old `b < r` cutoff dropped 51–80 %
+        // to ~2.16:1, so every integer step must now hold the contrast floor.
+        let mut worst = f32::INFINITY;
+        for pct in 0..=125 {
+            let c = heat_readout_color(pct as f32);
+            let cr = contrast_ratio(c, BG_PAGE);
+            worst = worst.min(cr);
+            assert!(
+                cr >= MIN_HEAT_CONTRAST,
+                "{pct}% readout contrast {cr:.2}:1 below floor: {c:?}"
+            );
+        }
+        assert!(worst >= MIN_HEAT_CONTRAST, "worst contrast {worst:.2}:1");
+        for pct in 51..=80 {
+            let cr = contrast_ratio(heat_readout_color(pct as f32), BG_PAGE);
+            assert!(cr >= MIN_HEAT_CONTRAST, "{pct}% dropped to {cr:.2}:1");
+        }
     }
 
     #[test]
