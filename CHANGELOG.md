@@ -6,6 +6,12 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-06
+
+Pure-CPU 1080p telemetry pixel dashboard (`llama-screen`), calibrated Thermal Strain and Compute Effort, content-free dashboard telemetry (`dash.json`), `llama-cast` raw frame streaming, `llama-light` thermal/effort metrics, and content-free `show_text = false` default.
+
+Upgrading notes: `[tty] show_text` now defaults to `false` in `llama-watch` (existing `/etc/llama-bored/watch.toml` files are kept; set `show_text = false` explicitly if you want `llama-cast` tty/grid modes without `stream_text = true`); `install.sh` installs `llama-screen` and `/etc/llama-bored/screen.toml` without enabling it — run `systemctl enable --now llama-screen` (stop any existing kmscon/VT console on the display first) and optionally set `source = "frame"` in `/etc/llama-bored/cast.toml` for the rounded-corner HD TV stream.
+
 ### Added
 
 - `llama-screen`: pure-CPU 1920x1080 telemetry dashboard renderer (`tiny-skia` + `fontdue`) with zero GPU compute and zero extra compute VRAM. Renders a five-zone rounded-corner interface built around Speed, Effort, and Yield (outcome per effort), multi-model kinetic activity lanes (slots and live token-cadence waveforms without prompt or response text), per-GPU hardware cards (SM and memory-bandwidth utilisation, clocks, VRAM, power, temperature, and throttle badges), a dual-track synchronized timeline with Thermal Strain overlay and Yield heatmap strip, and a content-free recent requests ledger. Outputs directly to Linux DRM/KMS dumb buffers and atomically publishes `/run/llama-screen/frame.rgb` for `llama-cast`.
