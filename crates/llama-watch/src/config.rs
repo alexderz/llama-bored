@@ -1540,7 +1540,7 @@ mod defaults {
         2
     }
     pub(super) fn show_text() -> bool {
-        true
+        false
     }
     pub(super) fn ctx_history_h() -> u32 {
         6

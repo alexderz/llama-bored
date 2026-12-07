@@ -24,6 +24,7 @@ use llama_core::wire::ACTIVITY_MAX_PCT;
 
 use crate::config::{IdleMode, ValidWatchConfig};
 use crate::load::{IdleFloor, Winner};
+use crate::thermal::{EffortState, ThermalState, compute_effort, compute_thermal};
 
 pub use llama_core::sample::{AiState, ModelInfo, Snapshot};
 
@@ -67,11 +68,21 @@ pub struct GpuDeviceTelemetry {
     pub identity: GpuDeviceIdentity,
     pub label: String,
     pub util_pct: Option<f32>,
+    /// Memory controller bandwidth utilisation, percent (NVML).
+    pub mem_util_pct: Option<f32>,
     pub temp_c: Option<f32>,
     pub extra: GpuExtra,
     /// Memory-junction °C from `NVML_FI_DEV_MEMORY_TEMP`. `None` when the
     /// card has no such sensor or the read failed. Never a stand-in zero.
     pub mem_temp_c: Option<f32>,
+    /// Graphics/SM clock in MHz, when available.
+    pub sm_mhz: Option<u32>,
+    /// Memory clock in MHz, when available.
+    pub mem_mhz: Option<u32>,
+    /// Card fan speed, 0..=100 %, when available.
+    pub fan_pct: Option<u8>,
+    /// Active NVML throttle reason bitmask, when available.
+    pub throttle_bits: Option<u64>,
     /// Optional blower rpm from `[gpu.fan]`. `None` when unset or unreadable.
     pub fan_rpm: Option<u32>,
     /// `pwmN` duty 0..=255 from the same chip. `None` when the file is absent.
@@ -142,6 +153,12 @@ pub struct WatchSample {
     /// trailing `cpu_window_s` and stay `None` until a stored sample is that
     /// old; health says whether the file was readable.
     pub host_io: HostIo,
+    /// Calibrated normalized Thermal Strain across GPUs, CPU, coolant, NVMe, and board.
+    pub thermal: ThermalState,
+    /// Per-device instantaneous Compute Effort (SM%, memory BW%, per-card power, CPU top-k).
+    pub effort: EffortState,
+    /// Monotonic session energy integrated since watcher start, Watt-hours.
+    pub energy_wh: Option<f64>,
 }
 
 /// 10 Hz collector. [`Self::sample`] takes the clock and a llama view.
@@ -286,6 +303,10 @@ pub(crate) struct Collector<'a, B, L> {
     fans: Option<FanSource>,
     /// `[temps]` (#74): discovered every 30 s, read at most once a second.
     temps: Option<TempSource>,
+    /// Session energy integrator (Watt-hours since start).
+    energy_wh_total: f64,
+    energy_tick_at: Option<Instant>,
+    energy_seen: bool,
     _config: PhantomData<&'a ()>,
 }
 
@@ -420,6 +441,9 @@ where
             llama_enabled: config.llama.enabled,
             fans: FanSource::new(&config.fans),
             temps: TempSource::new(&config.temps),
+            energy_wh_total: 0.0,
+            energy_tick_at: None,
+            energy_seen: false,
             _config: PhantomData,
         }
     }
@@ -461,6 +485,28 @@ where
         let (ai, models) = self.apply_view(llama, &mut errors);
         let activity = self.activity_load(mono, gpu_pct, cpu_pct, &devices);
         let host_io = self.sample_host_io(mono, &mut errors);
+        let thermal = compute_thermal(&devices, temps.as_deref(), cpu_c, coolant_c, gpu_c);
+        let effort = compute_effort(&devices, gpu_pct, cpu_topk_pct, self.gpu_idle_w);
+        let total_w = match (
+            gpu.power_mw.map(|mw| f64::from(mw) / 1000.0),
+            activity.cpu_w,
+        ) {
+            (Some(g), Some(c)) => Some(g + c),
+            (Some(g), None) => Some(g),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        if let Some(w) = total_w.filter(|w| w.is_finite() && *w >= 0.0) {
+            if let Some(prev_at) = self.energy_tick_at {
+                let dt_s = mono.saturating_duration_since(prev_at).as_secs_f64();
+                if dt_s.is_finite() && dt_s > 0.0 && dt_s <= 60.0 {
+                    self.energy_wh_total += (w * dt_s) / 3600.0;
+                }
+            }
+            self.energy_seen = true;
+            self.energy_tick_at = Some(mono);
+        }
+        let energy_wh = self.energy_seen.then_some(self.energy_wh_total);
         WatchSample {
             snapshot: Snapshot {
                 t_mono: mono,
@@ -491,6 +537,9 @@ where
                 failed: self.processes_failed,
             },
             host_io,
+            thermal,
+            effort,
+            energy_wh,
         }
     }
 
@@ -668,6 +717,7 @@ where
                 label: self.gpu_config.label(&row.identity),
                 identity: row.identity,
                 util_pct: r.util_pct.ok(),
+                mem_util_pct: r.mem_util_pct,
                 temp_c: r.temp_c.ok(),
                 extra: GpuExtra {
                     vram_used: memory.map(|m| m.0),
@@ -676,6 +726,10 @@ where
                     power_limit_mw: r.power_limit_mw.ok(),
                 },
                 mem_temp_c: r.mem_temp_c,
+                sm_mhz: r.sm_mhz,
+                mem_mhz: r.mem_mhz,
+                fan_pct: r.fan_pct,
+                throttle_bits: r.throttle_bits,
                 fan_rpm: None,
                 fan_pwm: None,
             });

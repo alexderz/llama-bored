@@ -5,10 +5,11 @@
 # H.264) to the networks below and to nobody else. Anyone allowed can watch
 # what tty11 shows: model names, rates, context use, host load.
 # tty11 (and the grid file) includes the IN/OUT prompt and completion
-# panels whenever [tty] show_text = true in watch.toml, which is the
-# default. Any allowed peer can read prompt and output text unless
-# [tty] show_text = false. Set stream_text = true below only when you
-# mean to cast that text.
+# panels whenever [tty] show_text = true in watch.toml. New watch.toml files
+# default it to false; older installs may omit the key, which llama-cast
+# treats as on until a positive `show_text = false` is proven. Any allowed
+# peer can read prompt and output text whenever those panels are shown.
+# Set stream_text = true below only when you mean to cast that text.
 #
 # tty mode reads /dev/vcsa11 (read-only). grid mode reads the grid file
 # (the llama-view group can already read that directory). It also reads the
@@ -109,14 +110,25 @@ ffmpeg = "/usr/bin/ffmpeg"
 # An unknown name is a config error.
 # encoder = "auto"
 
-# Picture source: "tty" (default, /dev/vcsa11) or "grid" (the grid file,
-# each cell in its own RGB). "tty" is today's stream.
+# Picture source: "tty" (default, /dev/vcsa11), "grid" (the grid file,
+# each cell in its own RGB), or "frame" (the 1920x1080 RGB24 frame that
+# llama-screen publishes; no console font or vcsa is read).
 # source = "tty"
 
 # Grid file, an absolute path of at most 255 bytes. Opened only when
 # source is "grid". The default is the path llama-view uses. A value that
 # is set is checked in tty mode too, and still not opened there.
 # grid = "/run/llama-watch-grid/grid"
+
+# Raw frame file, an absolute path of at most 255 bytes. Opened only when
+# source is "frame"; llama-screen writes it with UMask=0027 as
+# llama-screen:llama-view 0640, so llama-cast (llama-view) can read it. Frame
+# mode reads no tty text and starts without stream_text = true. `llama-cast
+# check` prints a note when the file is missing; in `run` mode RawFrameSource
+# holds the last valid frame if the file momentarily disappears or fails on a
+# cold start (per stream).
+# source = "frame"
+# frame = "/run/llama-screen/frame.rgb"
 
 # Console font: "12x24" (default), "12x22", "10x18" or "9x18". In tty mode
 # this must match `[tty] font` in watch.toml, or the picture is garbled.

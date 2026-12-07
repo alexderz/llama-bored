@@ -75,6 +75,7 @@ fn publish(path: &std::path::Path, t_mono_ns: u64) {
             cpu_psi_pct: None,
             swap_used_bytes: None,
             swap_total_bytes: None,
+            ..Default::default()
         },
         gpus: Vec::new(),
         ai: Ai {

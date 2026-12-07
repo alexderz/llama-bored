@@ -23,7 +23,7 @@ use crate::encoder::{self, Codec, Encoder, Settings};
 use crate::font::Psf2;
 use crate::http::{self, App, Limits, Live, ServerConfig, Stats};
 use crate::render::FRAME_BYTES;
-use crate::source::{self, FrameSource, GridSource, VcsaSource};
+use crate::source::{self, FrameSource, GridSource, RawFrameSource, VcsaSource};
 use crate::ssdp;
 
 /// Exit status for a usage or config error. The unit does not restart on it.
@@ -144,6 +144,7 @@ fn summary(config: &Config) -> String {
 
 fn font_summary(config: &Config) -> &'static str {
     match (config.source, config.font) {
+        (Source::Frame, _) => "none",
         (Source::Grid, None) => "auto",
         (_, Some(font)) => font.label(),
         (Source::Tty, None) => Font::Hack12x24.label(),
@@ -184,6 +185,8 @@ pub fn check_output(
             }
             source::GridInspect::Note(text) => lines.push(format!("note: {text}")),
         }
+    } else if config.source == Source::Frame {
+        lines.push(source::inspect_frame(&config.frame));
     }
     let status = if let Some(codec) = encoder {
         lines.push(format!("encoder: {codec}"));
@@ -207,6 +210,7 @@ pub fn cast_banner(config: &Config, device_name: &str) -> String {
     let picture = match config.source {
         Source::Tty => "tty11".to_owned(),
         Source::Grid => format!("grid {}", config.grid.display()),
+        Source::Frame => format!("frame {}", config.frame.display()),
     };
     format!("casting {picture} as {device_name:?}: {}", summary(config))
 }
@@ -246,6 +250,10 @@ pub fn execute(command: &Command) -> i32 {
 /// Refuse unless tty11 is proven not to show prompt text, or `stream_text`
 /// is set. A missing, unreadable, or unparseable watch.toml is a refusal.
 fn enforce_stream_text(config: &Config) -> Result<(), i32> {
+    if config.source == Source::Frame {
+        // `llama-screen` consumes only content-free `snapshot.json` and `dash.json`.
+        return Ok(());
+    }
     let state = inspect_watch_show_text(Path::new(WATCH_CONFIG_PATH));
     match gate_stream_text(&state, config.stream_text) {
         StreamTextGate::Allow => Ok(()),
@@ -350,36 +358,43 @@ fn run(config: &Config) -> i32 {
             return 1;
         }
     };
-    let (screen, origin): (Arc<dyn FrameSource>, String) = if config.source == Source::Tty {
-        let Some((_, font)) = fonts.into_iter().next() else {
-            err("font: none configured");
-            return EXIT_CONFIG;
-        };
-        let screen: Arc<dyn FrameSource> = Arc::new(VcsaSource::new(
-            PathBuf::from(source::VCSA_PATH),
-            font,
-            config.palette,
-        ));
-        // A missing or unreadable tty11 is logged, not fatal: each stream
-        // retries, and ends at once while it stays unreadable.
-        let mut probe = vec![0_u8; FRAME_BYTES];
-        if let Err(e) = screen.frame(&mut probe) {
-            log::emit(
-                &mut log::Stderr,
-                Priority::Warning,
-                &format!("{}: {e}", source::VCSA_PATH),
-            );
+    let (screen, origin): (Arc<dyn FrameSource>, String) = match config.source {
+        Source::Tty => {
+            let Some((_, font)) = fonts.into_iter().next() else {
+                err("font: none configured");
+                return EXIT_CONFIG;
+            };
+            let screen: Arc<dyn FrameSource> = Arc::new(VcsaSource::new(
+                PathBuf::from(source::VCSA_PATH),
+                font,
+                config.palette,
+            ));
+            // A missing or unreadable tty11 is logged, not fatal: each stream
+            // retries, and ends at once while it stays unreadable.
+            let mut probe = vec![0_u8; FRAME_BYTES];
+            if let Err(e) = screen.frame(&mut probe) {
+                log::emit(
+                    &mut log::Stderr,
+                    Priority::Warning,
+                    &format!("{}: {e}", source::VCSA_PATH),
+                );
+            }
+            (screen, source::VCSA_PATH.to_owned())
         }
-        (screen, source::VCSA_PATH.to_owned())
-    } else {
-        // A missing grid is a notice on the picture, not a failed start.
-        let auto = font_is_auto(config);
-        let psfs = fonts.into_iter().map(|(_, psf)| psf).collect();
-        let origin = config.grid.display().to_string();
-        (
-            Arc::new(GridSource::new(config.grid.clone(), psfs, auto)),
-            origin,
-        )
+        Source::Grid => {
+            // A missing grid is a notice on the picture, not a failed start.
+            let auto = font_is_auto(config);
+            let psfs = fonts.into_iter().map(|(_, psf)| psf).collect();
+            let origin = config.grid.display().to_string();
+            (
+                Arc::new(GridSource::new(config.grid.clone(), psfs, auto)),
+                origin,
+            )
+        }
+        Source::Frame => {
+            let origin = config.frame.display().to_string();
+            (Arc::new(RawFrameSource::new(config.frame.clone())), origin)
+        }
     };
     let listener = match TcpListener::bind(config.listen) {
         Ok(listener) => listener,
@@ -463,5 +478,32 @@ fn run(config: &Config) -> i32 {
             err(&format!("serve: {e}"));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_source_needs_no_stream_text_opt_in() {
+        // `llama-screen` renders only the content-free snapshot/dash files, so
+        // frame mode bypasses the `[tty] show_text` gate even when
+        // `stream_text = false`.
+        let config = Config::from_toml(
+            "listen = \"127.0.0.1:19478\"\n\
+             allow = [\"127.0.0.1/32\"]\n\
+             source = \"frame\"\n\
+             frame = \"/run/llama-screen/frame.rgb\"\n\
+             stream_text = false\n",
+        )
+        .expect("frame config");
+        assert_eq!(config.source, Source::Frame);
+        assert!(!config.stream_text);
+        assert_eq!(
+            enforce_stream_text(&config),
+            Ok(()),
+            "frame mode reads no tty text and must start without stream_text"
+        );
     }
 }

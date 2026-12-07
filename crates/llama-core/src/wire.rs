@@ -248,8 +248,17 @@ pub struct SuspectedLoadWire {
     pub count: u64,
 }
 
+/// Longest thermal/effort source label on [`Host`].
+pub const MAX_SOURCE_LABEL_CHARS: usize = 24;
+/// Upper bound on `host.energy_wh` (1 billion Wh).
+pub const MAX_ENERGY_WH: f64 = 1.0e9;
+/// Upper bound on GPU core clock, MHz.
+pub const MAX_SM_MHZ: u32 = 20_000;
+/// Upper bound on GPU memory clock, MHz.
+pub const MAX_MEM_MHZ: u32 = 50_000;
+
 /// One physical GPU; host GPU fields remain the legacy primary device.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuWire {
     /// Unique device index.
     pub index: u32,
@@ -266,9 +275,15 @@ pub struct GpuWire {
     /// Utilisation, percent.
     #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
     pub gpu_pct: Option<f32>,
+    /// Memory controller bandwidth utilisation, percent (NVML).
+    #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
+    pub mem_util_pct: Option<f32>,
     /// Temperature, Celsius.
     #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
     pub gpu_c: Option<f32>,
+    /// Memory-junction temperature, Celsius, when exposed.
+    #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
+    pub mem_temp_c: Option<f32>,
     /// Power draw, watts.
     #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
     pub gpu_w: Option<f32>,
@@ -281,11 +296,23 @@ pub struct GpuWire {
     /// Total device memory, bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_total_bytes: Option<u64>,
+    /// Graphics/SM clock, MHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_mhz: Option<u32>,
+    /// Memory clock, MHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mhz: Option<u32>,
+    /// Card fan speed, percent 0..=100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_pct: Option<u8>,
+    /// Active NVML clock throttle reason bitmask (0 = not throttled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle_bits: Option<u64>,
 }
 
-/// Host numbers. Percents are 0..=100, except `activity_pct`, which is
-/// 0..=[`ACTIVITY_MAX_PCT`]. Temperatures are −20..=150 °C.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Host numbers. Percents are 0..=100, except `activity_pct` and `thermal_pct`,
+/// which are 0..=[`ACTIVITY_MAX_PCT`]. Temperatures are −20..=150 °C.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Host {
     /// Composite load percent: `max(gpu, cpu_topk)`.
     #[serde(with = "finite_f32")]
@@ -365,6 +392,27 @@ pub struct Host {
     /// Swap total, bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_total_bytes: Option<u64>,
+    /// Normalized hottest thermal strain across sensors, 0..=[`ACTIVITY_MAX_PCT`].
+    /// 100 is sustained heavy heat; 125 is blazing peak.
+    #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
+    pub thermal_pct: Option<f32>,
+    /// Short printable ASCII label naming the sensor setting `thermal_pct`
+    /// (for example `"3090 76C"` or `"NV0 73C"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_source: Option<String>,
+    /// Raw hottest temperature across tracked sensors, °C.
+    #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
+    pub hottest_c: Option<f32>,
+    /// Per-device busiest compute/bandwidth/power effort, 0..=100.
+    #[serde(default, with = "finite_f32", skip_serializing_if = "Option::is_none")]
+    pub effort_pct: Option<f32>,
+    /// Short printable ASCII label naming the bottleneck setting `effort_pct`
+    /// (for example `"3090 SM"`, `"3090 MEM"`, `"CPU"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
+    /// Monotonic session energy integrated since watcher start, Watt-hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_wh: Option<f64>,
 }
 
 /// llama-swap state and the models to draw.
@@ -915,6 +963,33 @@ pub fn validate(snapshot: &WireSnapshot) -> Result<(), WireError> {
     check_pct("io_psi_pct", snapshot.host.io_psi_pct)?;
     check_pct("mem_psi_pct", snapshot.host.mem_psi_pct)?;
     check_pct("cpu_psi_pct", snapshot.host.cpu_psi_pct)?;
+    check_range(
+        "thermal_pct",
+        snapshot.host.thermal_pct,
+        0.0,
+        ACTIVITY_MAX_PCT,
+    )?;
+    if let Some(src) = &snapshot.host.thermal_source
+        && !is_source_label(src)
+    {
+        return Err(WireError::OutOfRange {
+            field: "thermal_source",
+        });
+    }
+    check_temp("hottest_c", snapshot.host.hottest_c)?;
+    check_pct("effort_pct", snapshot.host.effort_pct)?;
+    if let Some(src) = &snapshot.host.effort_source
+        && !is_source_label(src)
+    {
+        return Err(WireError::OutOfRange {
+            field: "effort_source",
+        });
+    }
+    if let Some(wh) = snapshot.host.energy_wh
+        && (!wh.is_finite() || !(0.0..=MAX_ENERGY_WH).contains(&wh))
+    {
+        return Err(WireError::OutOfRange { field: "energy_wh" });
+    }
     for (field, bytes) in [
         ("vram_used_bytes", snapshot.host.vram_used_bytes),
         ("vram_total_bytes", snapshot.host.vram_total_bytes),
@@ -1078,11 +1153,16 @@ fn validate_gpus(rows: &[GpuWire]) -> Result<(), WireError> {
             return Err(WireError::OutOfRange { field: "gpus" });
         }
         check_pct("gpu_pct", gpu.gpu_pct)?;
+        check_pct("mem_util_pct", gpu.mem_util_pct)?;
         check_temp("gpu_c", gpu.gpu_c)?;
+        check_temp("mem_temp_c", gpu.mem_temp_c)?;
         check_range("gpu_w", gpu.gpu_w, 0.0, MAX_WATTS)?;
         check_range("gpu_limit_w", gpu.gpu_limit_w, 0.0, MAX_WATTS)?;
         if gpu.vram_used_bytes.is_some_and(|v| v > MAX_MEM_BYTES)
             || gpu.vram_total_bytes.is_some_and(|v| v > MAX_MEM_BYTES)
+            || gpu.sm_mhz.is_some_and(|m| m > MAX_SM_MHZ)
+            || gpu.mem_mhz.is_some_and(|m| m > MAX_MEM_MHZ)
+            || gpu.fan_pct.is_some_and(|f| f > 100)
         {
             return Err(WireError::OutOfRange { field: "gpus" });
         }
@@ -1130,6 +1210,12 @@ fn validate_temps(temps: &[TempWire]) -> Result<(), WireError> {
         }
     }
     Ok(())
+}
+
+fn is_source_label(label: &str) -> bool {
+    !label.trim().is_empty()
+        && label.len() <= MAX_SOURCE_LABEL_CHARS
+        && label.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 fn check_pct(field: &'static str, value: Option<f32>) -> Result<(), WireError> {
@@ -1240,6 +1326,7 @@ mod tests {
                 cpu_psi_pct: None,
                 swap_used_bytes: None,
                 swap_total_bytes: None,
+                ..Default::default()
             },
             ai: Ai {
                 state: AiWire::Down,

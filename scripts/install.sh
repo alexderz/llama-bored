@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install kraken-lcd, llama-watch, llama-view, llama-light, llama-metrics
-# and llama-cast. Run with sudo. It is idempotent.
+# Install kraken-lcd, llama-watch, llama-view, llama-light, llama-metrics,
+# llama-cast and llama-screen. Run with sudo. It is idempotent.
 #
 # Root never runs git, cargo, rustc, or brew. scripts/stage.sh does that
 # review as the repo owner ($SUDO_USER), from a root-owned frozen copy of
@@ -35,10 +35,10 @@
 # to add it later; more than one refuses. llama-light (RGB
 # lighting) is installed but enabled for boot only with --enable-light; it
 # is never started here.
-# llama-metrics (the LAN Prometheus exporter) and llama-cast (tty11 as a
-# DLNA live video for TVs) are installed but never enabled or started here,
-# and the firewall is never touched: enabling them is a printed operator
-# step.
+# llama-metrics (the LAN Prometheus exporter), llama-cast (tty11 as a DLNA
+# live video for TVs) and llama-screen (the pure-CPU 1080p telemetry
+# renderer) are installed but never enabled or started here, and the
+# firewall is never touched: enabling them is a printed operator step.
 #
 # `--self-test` refuses root and does not call sudo, udevadm,
 # systemd-sysusers, systemd-tmpfiles, setfacl, or systemctl.
@@ -110,7 +110,7 @@ copy_regular() {
 # re-read a user-writable path.
 freeze_staging() {
   local repo=$1 dest_root=$2
-  local dir config_dest config_new watch_dest light_dest metrics_dest cast_dest
+  local dir config_dest config_new watch_dest light_dest metrics_dest cast_dest screen_dest
   dir="$(mktemp -d)"
   chmod 0700 "$dir" || {
     rm -rf -- "$dir"
@@ -153,6 +153,14 @@ freeze_staging() {
     return 1
   }
   copy_regular "$repo/packaging/llama-cast.service" "$dir/llama-cast.service" || {
+    rm -rf -- "$dir"
+    return 1
+  }
+  copy_regular "$repo/target/release/llama-screen" "$dir/llama-screen" || {
+    rm -rf -- "$dir"
+    return 1
+  }
+  copy_regular "$repo/packaging/llama-screen.service" "$dir/llama-screen.service" || {
     rm -rf -- "$dir"
     return 1
   }
@@ -347,6 +355,33 @@ freeze_staging() {
       return 1
     }
   fi
+  # screen.toml: the operator's file is kept; the example is installed only
+  # when there is none.
+  screen_dest="$(dest_path "$dest_root" /etc/llama-bored/screen.toml)"
+  if [[ -e "$screen_dest" ]]; then
+    if [[ -L "$screen_dest" || ! -f "$screen_dest" ]]; then
+      echo "install.sh: $screen_dest is not a regular file" >&2
+      rm -rf -- "$dir"
+      return 1
+    fi
+    copy_regular "$screen_dest" "$dir/screen.toml" || {
+      rm -rf -- "$dir"
+      return 1
+    }
+    printf 'keep\n' >"$dir/screen.mode" || {
+      rm -rf -- "$dir"
+      return 1
+    }
+  else
+    copy_regular "$repo/packaging/screen.example.toml" "$dir/screen.toml" || {
+      rm -rf -- "$dir"
+      return 1
+    }
+    printf 'install\n' >"$dir/screen.mode" || {
+      rm -rf -- "$dir"
+      return 1
+    }
+  fi
   printf '%s\n' "$dir"
 }
 
@@ -361,11 +396,13 @@ show_staging_hashes() {
     "$staging/llama-light"
     "$staging/llama-metrics"
     "$staging/llama-cast"
+    "$staging/llama-screen"
     "$staging/kraken-lcd.service"
     "$staging/llama-watch.service"
     "$staging/llama-light.service"
     "$staging/llama-metrics.service"
     "$staging/llama-cast.service"
+    "$staging/llama-screen.service"
     "$staging/llama-bored.sysusers"
     "$staging/llama-bored.tmpfiles"
     "$staging/71-kraken-lcd.rules"
@@ -380,6 +417,7 @@ show_staging_hashes() {
     "$staging/light.toml"
     "$staging/metrics.toml"
     "$staging/cast.toml"
+    "$staging/screen.toml"
   )
   # watch.toml is always staged. config.toml.new is the operator's hand-off, listed
   # when he prepared one, so the hashes cover the bytes that will be installed.
@@ -390,17 +428,17 @@ show_staging_hashes() {
 
 verify_staged_binary() {
   local staging=$1 got want count i name line
-  local -a names=(kraken-lcd llama-watch llama-view llama-light llama-metrics llama-cast)
-  local -a lines=(7 8 9 10 11 12)
+  local -a names=(kraken-lcd llama-watch llama-view llama-light llama-metrics llama-cast llama-screen)
+  local -a lines=(7 8 9 10 11 12 13)
   # Line 7 is the writer, line 8 the watcher, line 9 the view, line 10 the
-  # light writer, line 11 the metrics exporter, line 12 the DLNA streamer.
-  # Same order as check.sh.
+  # light writer, line 11 the metrics exporter, line 12 the DLNA streamer,
+  # line 13 the screen renderer. Same order as check.sh.
   count="$(awk 'END { print NR }' "$staging/check-provenance.txt")"
-  if [[ "$count" -ne 12 ]]; then
-    echo "install.sh: staged provenance must have 12 lines" >&2
+  if [[ "$count" -ne 13 ]]; then
+    echo "install.sh: staged provenance must have 13 lines" >&2
     return 1
   fi
-  for i in 0 1 2 3 4 5; do
+  for i in 0 1 2 3 4 5 6; do
     name="${names[$i]}"
     line="${lines[$i]}"
     if ! got="$(sha256sum -- "$staging/$name")"; then
@@ -423,7 +461,7 @@ verify_staged_binary() {
 verify_staged_matches_disk() {
   local staging=$1 repo=$2 dest_root=$3
   local config_mode config_src config_new watch_mode watch_src light_mode light_src pair staged live
-  local metrics_mode metrics_src cast_mode cast_src
+  local metrics_mode metrics_src cast_mode cast_src screen_mode screen_src
   local -a pairs=(
     kraken-lcd:target/release/kraken-lcd
     llama-watch:target/release/llama-watch
@@ -435,6 +473,8 @@ verify_staged_matches_disk() {
     llama-metrics.service:packaging/llama-metrics.service
     llama-cast:target/release/llama-cast
     llama-cast.service:packaging/llama-cast.service
+    llama-screen:target/release/llama-screen
+    llama-screen.service:packaging/llama-screen.service
     kraken-lcd.service:packaging/kraken-lcd.service
     llama-watch.service:packaging/llama-watch.service
     llama-bored.sysusers:packaging/llama-bored.sysusers
@@ -519,6 +559,19 @@ verify_staged_matches_disk() {
   fi
   if ! cmp -s -- "$staging/cast.toml" "$cast_src"; then
     echo "install.sh: staged cast.toml does not match the reviewed cast.toml" >&2
+    return 1
+  fi
+  if ! screen_mode="$(tr -d '[:space:]' <"$staging/screen.mode")"; then
+    echo "install.sh: staged screen mode is unreadable" >&2
+    return 1
+  fi
+  if [[ "$screen_mode" == "install" ]]; then
+    screen_src="$repo/packaging/screen.example.toml"
+  else
+    screen_src="$(dest_path "$dest_root" /etc/llama-bored/screen.toml)"
+  fi
+  if ! cmp -s -- "$staging/screen.toml" "$screen_src"; then
+    echo "install.sh: staged screen.toml does not match the reviewed screen.toml" >&2
     return 1
   fi
   config_new="$(dest_path "$dest_root" /etc/llama-bored/config.toml.new)"
@@ -948,6 +1001,18 @@ rollback_note_cast() {
   fi
 }
 
+# "Created llama-screen": same rule as llama-cast.
+# shellcheck disable=SC2329 # called from commit_new_file
+rollback_note_screen() {
+  local base
+  base="$(basename -- "$1")"
+  if [[ "$base" == "llama-screen" || "$base" == "llama-screen.service" ]]; then
+    if [[ "${INSTALL_SCREEN_WAS_ABSENT:-}" == 1 ]]; then
+      INSTALL_CREATED_SCREEN=1
+    fi
+  fi
+}
+
 # A failed run with a non-empty record leaves this file. The next install
 # refuses until the printed rollback removes it.
 rollback_marker_path() {
@@ -1029,6 +1094,9 @@ print_rollback() {
   if [[ "${INSTALL_CREATED_CAST:-0}" == 1 ]]; then
     echo "  systemctl disable --now llama-cast.service"
   fi
+  if [[ "${INSTALL_CREATED_SCREEN:-0}" == 1 ]]; then
+    echo "  systemctl disable --now llama-screen.service"
+  fi
   n=${#ROLLBACK_KIND[@]}
   for ((i = n - 1; i >= 0; i--)); do
     path="${ROLLBACK_PATH[$i]}"
@@ -1094,9 +1162,10 @@ the steps below; run them yourself, as root, one at a time.
 
 Upgrading an install that already runs? Move the running units onto the new
 binaries. try-restart restarts only units that are running now (here any of
-llama-watch, kraken-lcd, llama-light, llama-metrics, llama-cast); a stopped
+llama-watch, kraken-lcd, llama-light, llama-metrics, llama-cast,
+llama-screen); a stopped
 unit stays stopped and nothing is enabled:
-  systemctl try-restart llama-watch kraken-lcd llama-light llama-metrics llama-cast
+  systemctl try-restart llama-watch kraken-lcd llama-light llama-metrics llama-cast llama-screen
 
 Optional:
   usermod -aG llama-view $SUDO_USER   # mirror tty11 with llama-view; log in again
@@ -1104,6 +1173,7 @@ EOF
   print_light_steps
   print_metrics_steps
   print_cast_steps
+  print_screen_steps
   print_rollback
 }
 
@@ -1121,9 +1191,10 @@ a time.
 
 Upgrading an install that already runs? Move the running units onto the new
 binaries. try-restart restarts only units that are running now (here any of
-llama-watch, llama-light, llama-metrics, llama-cast); a stopped unit stays
+llama-watch, llama-light, llama-metrics, llama-cast, llama-screen); a stopped
+unit stays
 stopped and nothing is enabled:
-  systemctl try-restart llama-watch llama-light llama-metrics llama-cast
+  systemctl try-restart llama-watch llama-light llama-metrics llama-cast llama-screen
 
 Optional:
   usermod -aG llama-view $SUDO_USER   # mirror tty11 with llama-view; log in again
@@ -1136,6 +1207,7 @@ EOF
   print_light_steps
   print_metrics_steps
   print_cast_steps
+  print_screen_steps
   print_rollback
 }
 
@@ -1176,6 +1248,23 @@ To turn it on:
   yourself, for example:
   firewall-cmd --permanent --zone=internal --add-port=1900/udp --add-port=19478/tcp && firewall-cmd --reload
   On the TV: Roku Media Player -> llama-bored -> llama-bored live.
+EOF
+}
+
+print_screen_steps() {
+  cat <<'EOF'
+
+Telemetry dashboard (llama-screen) is installed, not enabled. It renders
+the content-free snapshot/dash on the CPU at 1920x1080 as a DRM dumb
+buffer, and writes /run/llama-screen/frame.rgb for llama-cast
+(source = "frame"). It reads no prompt or output text and opens no socket.
+To turn it on:
+  /usr/local/libexec/llama-bored/llama-screen check --config /etc/llama-bored/screen.toml
+  systemctl enable --now llama-screen
+  Point a TV at it by setting source = "frame" and
+  frame = "/run/llama-screen/frame.rgb" in /etc/llama-bored/cast.toml,
+  then follow the llama-cast steps above. Frame mode needs no
+  stream_text = true.
 EOF
 }
 
@@ -1673,6 +1762,7 @@ commit_new_file() {
   rollback_note_watch "$dest"
   rollback_note_metrics "$dest"
   rollback_note_cast "$dest"
+  rollback_note_screen "$dest"
 }
 
 # Stage removal of an obsolete path. `kind` is file (a regular file) or
@@ -1823,6 +1913,7 @@ apply_from_staging() {
   local kbd_node kbd_pin kbd_mode
   local metrics_binary metrics_unit metrics_mode metrics_dest
   local cast_binary cast_unit cast_mode cast_dest
+  local screen_binary screen_unit screen_mode screen_dest
   local kraken_count kraken_rel kraken_path
   local -a scan=() trial=()
   ROLLBACK_KIND=()
@@ -1840,6 +1931,8 @@ apply_from_staging() {
   INSTALL_METRICS_WAS_ABSENT=0
   INSTALL_CREATED_CAST=0
   INSTALL_CAST_WAS_ABSENT=0
+  INSTALL_CREATED_SCREEN=0
+  INSTALL_SCREEN_WAS_ABSENT=0
   INSTALL_RULES_CHANGED=0
   INSTALL_CONFIG_BAK_NEW=0
   INSTALL_CONFIG_BAK_PATH=""
@@ -1916,6 +2009,10 @@ apply_from_staging() {
     echo "install.sh: staged cast mode is unreadable" >&2
     return 1
   fi
+  if ! screen_mode="$(tr -d '[:space:]' <"$staging/screen.mode")"; then
+    echo "install.sh: staged screen mode is unreadable" >&2
+    return 1
+  fi
 
   binary_dest="$(dest_path "$dest_root" /usr/local/libexec/llama-bored/kraken-lcd)"
   watch_binary="$(dest_path "$dest_root" /usr/local/libexec/llama-bored/llama-watch)"
@@ -1948,6 +2045,12 @@ apply_from_staging() {
   if [[ ! -e "$cast_binary" && ! -e "$cast_unit" ]]; then
     INSTALL_CAST_WAS_ABSENT=1
   fi
+  screen_binary="$(dest_path "$dest_root" /usr/local/libexec/llama-bored/llama-screen)"
+  screen_unit="$(dest_path "$dest_root" /etc/systemd/system/llama-screen.service)"
+  screen_dest="$(dest_path "$dest_root" /etc/llama-bored/screen.toml)"
+  if [[ ! -e "$screen_binary" && ! -e "$screen_unit" ]]; then
+    INSTALL_SCREEN_WAS_ABSENT=1
+  fi
 
   # Writes start here. The hook arms on the first one.
   must backup_live_config "$staging" "$dest_root" "$prev" || return 1
@@ -1973,6 +2076,12 @@ apply_from_staging() {
     "staged llama-cast.service.new" || return 1
   if [[ "$cast_mode" == "install" ]]; then
     must stage_new_file 0644 "$staging/cast.toml" "$cast_dest" "staged cast.toml.new" || return 1
+  fi
+  must stage_new_file 0755 "$staging/llama-screen" "$screen_binary" "staged llama-screen.new" || return 1
+  must stage_new_file 0644 "$staging/llama-screen.service" "$screen_unit" \
+    "staged llama-screen.service.new" || return 1
+  if [[ "$screen_mode" == "install" ]]; then
+    must stage_new_file 0644 "$staging/screen.toml" "$screen_dest" "staged screen.toml.new" || return 1
   fi
   must stage_new_file 0644 "$staging/llama-hack-12x24.psfu" "$font_dest" \
     "staged llama-hack-12x24.psfu.new" || return 1
@@ -2143,6 +2252,11 @@ apply_from_staging() {
   if [[ "$cast_mode" == "install" ]]; then
     must commit_new_file "$cast_dest" || return 1
   fi
+  must commit_new_file "$screen_binary" || return 1
+  must commit_new_file "$screen_unit" || return 1
+  if [[ "$screen_mode" == "install" ]]; then
+    must commit_new_file "$screen_dest" || return 1
+  fi
   must commit_new_file "$font_dest" || return 1
   must commit_new_file "$font22_dest" || return 1
   must commit_new_file "$font18_dest" || return 1
@@ -2163,7 +2277,7 @@ apply_from_staging() {
   config_bak="$(dest_path "$dest_root" "/etc/llama-bored/config.toml.bak-$prev")"
   # The other configs are only written when absent, so this run makes no
   # backup of them; older installs' backups are still trimmed.
-  INSTALL_BACKUP_DESTS+=("$config_dest" "$watch_dest" "$light_dest" "$metrics_dest" "$cast_dest")
+  INSTALL_BACKUP_DESTS+=("$config_dest" "$watch_dest" "$light_dest" "$metrics_dest" "$cast_dest" "$screen_dest")
   if [[ "$CONFIG_ACTION" == "swap" && -e "$config_dest" ]] \
     && cmp -s -- "$CONFIG_SOURCE" "$config_dest"; then
     # The migrated config is the live one already: nothing to write (#57).
@@ -2201,9 +2315,9 @@ apply_from_staging() {
     INSTALL_ENABLED_LIGHT=1
     mark_write "enabled llama-light"
   fi
-  # llama-metrics and llama-cast are never enabled or started here, and the
-  # firewall is never touched. print_metrics_steps and print_cast_steps
-  # print the operator's steps.
+  # llama-metrics, llama-cast and llama-screen are never enabled or started
+  # here, and the firewall is never touched. print_metrics_steps,
+  # print_cast_steps and print_screen_steps print the operator's steps.
 
   sha_dest="$(dest_path "$dest_root" /usr/local/libexec/llama-bored/INSTALLED_SHA)"
   must commit_installed_sha "$sha_dest" "$head" || return 1
@@ -2686,18 +2800,21 @@ write_real_provenance() {
     git -C "$repo" describe --always --dirty || return 1
     (cd "$repo" && sha256sum target/release/kraken-lcd target/release/llama-watch \
       target/release/llama-view target/release/llama-light \
-      target/release/llama-metrics target/release/llama-cast) || return 1
+      target/release/llama-metrics target/release/llama-cast \
+      target/release/llama-screen) || return 1
   } >"$repo/target/check-provenance.txt"
 }
 
 write_fixture_provenance() {
   local repo=$1 head=$2 hash watch_hash view_hash light_hash metrics_hash cast_hash
+  local screen_hash
   hash="$(sha256sum -- "$repo/target/release/kraken-lcd" | awk '{ print $1 }')"
   watch_hash="$(sha256sum -- "$repo/target/release/llama-watch" | awk '{ print $1 }')"
   view_hash="$(sha256sum -- "$repo/target/release/llama-view" | awk '{ print $1 }')"
   light_hash="$(sha256sum -- "$repo/target/release/llama-light" | awk '{ print $1 }')"
   metrics_hash="$(sha256sum -- "$repo/target/release/llama-metrics" | awk '{ print $1 }')"
   cast_hash="$(sha256sum -- "$repo/target/release/llama-cast" | awk '{ print $1 }')"
+  screen_hash="$(sha256sum -- "$repo/target/release/llama-screen" | awk '{ print $1 }')"
   mkdir -p -- "$repo/target"
   {
     echo "rustc-fixture"
@@ -2712,6 +2829,7 @@ write_fixture_provenance() {
     echo "$light_hash  target/release/llama-light"
     echo "$metrics_hash  target/release/llama-metrics"
     echo "$cast_hash  target/release/llama-cast"
+    echo "$screen_hash  target/release/llama-screen"
   } >"$repo/target/check-provenance.txt"
 }
 
@@ -4039,6 +4157,8 @@ self_test() {
   cp -- "$ROOT/packaging/metrics.example.toml" "$repo/packaging/metrics.example.toml"
   cp -- "$ROOT/packaging/llama-cast.service" "$repo/packaging/llama-cast.service"
   cp -- "$ROOT/packaging/cast.example.toml" "$repo/packaging/cast.example.toml"
+  cp -- "$ROOT/packaging/llama-screen.service" "$repo/packaging/llama-screen.service"
+  cp -- "$ROOT/packaging/screen.example.toml" "$repo/packaging/screen.example.toml"
   cp -- "$ROOT/packaging/fonts/llama-hack-12x24.psfu" "$repo/packaging/fonts/llama-hack-12x24.psfu"
   cp -- "$ROOT/packaging/fonts/llama-hack-12x22.psfu" "$repo/packaging/fonts/llama-hack-12x22.psfu"
   cp -- "$ROOT/packaging/fonts/llama-hack-10x18.psfu" "$repo/packaging/fonts/llama-hack-10x18.psfu"
@@ -4052,6 +4172,7 @@ self_test() {
   printf 'fake-light\n' >"$repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   write_fixture_provenance "$repo" "$head"
 
   body="$(awk '/^install_real\(\)/{f=1} f{print} f && /^}$/{exit}' "$ROOT/scripts/install.sh")"
@@ -4262,7 +4383,7 @@ self_test() {
     "install -d -o kraken-lcd -g kraken-lcd -m 0755 /var/lib/kraken-lcd" \
     "runuser -u kraken-lcd -- /usr/local/libexec/llama-bored/kraken-lcd show-image --view <test-card>" \
     "systemctl enable --now kraken-lcd" \
-    "systemctl try-restart llama-watch kraken-lcd llama-light llama-metrics llama-cast" \
+    "systemctl try-restart llama-watch kraken-lcd llama-light llama-metrics llama-cast llama-screen" \
     'usermod -aG llama-view $SUDO_USER' \
     "how to roll back"; do
     [[ "$out" == *"$step"* ]] || {
@@ -5605,6 +5726,7 @@ self_test() {
   printf 'fake-light\n' >"$anchor_repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$anchor_repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$anchor_repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$anchor_repo/target/release/llama-screen"
   printf 'lock\n' >"$anchor_repo/Cargo.lock"
   printf 'toolchain\n' >"$anchor_repo/rust-toolchain.toml"
   printf 'target/\n' >"$anchor_repo/.gitignore"
@@ -5877,6 +5999,7 @@ self_test() {
   printf 'fake-light\n' >"$repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   write_fixture_provenance "$repo" "$head"
   INSTALL_FAKE_STAT='660 kraken-lcd'
   INSTALL_FAKE_GETFACL=$'user::rw-\ngroup::rw-\n'
@@ -6167,6 +6290,7 @@ self_test() {
   printf 'fake-light\n' >"$repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   write_fixture_provenance "$repo" "$head"
   unset INSTALL_FAKE_AURA_PIN INSTALL_FAKE_AURA_STAT
   LIGHT_ENABLE=0
@@ -6315,6 +6439,7 @@ self_test() {
   printf 'fake-light\n' >"$repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   write_fixture_provenance "$repo" "$head"
   unset INSTALL_FAIL_AT
 
@@ -6342,6 +6467,7 @@ self_test() {
   printf 'tampered\n' >"$repo/target/release/llama-cast"
   run_expect_fail verify_staged_matches_disk "$cast_stage" "$repo" "$cast"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   printf '\n# tampered\n' >>"$repo/packaging/llama-cast.service"
   run_expect_fail verify_staged_matches_disk "$cast_stage" "$repo" "$cast"
   cp -- "$ROOT/packaging/llama-cast.service" "$repo/packaging/llama-cast.service"
@@ -6452,6 +6578,146 @@ self_test() {
     "old-cast" "rollback restored the previous llama-cast"
   rm -rf -- "$cast_stage"
 
+  # llama-screen. Same contract as llama-cast: staged and hashed with the
+  # rest; its unit and config land verbatim; it is never enabled or
+  # started; the rollback removes what this run created and disables the
+  # unit first.
+  local screen screen_stage screen_out screen_section screen_log
+  printf 'fake-binary\n' >"$repo/target/release/kraken-lcd"
+  printf 'fake-watch\n' >"$repo/target/release/llama-watch"
+  printf 'fake-view\n' >"$repo/target/release/llama-view"
+  printf 'fake-light\n' >"$repo/target/release/llama-light"
+  printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
+  printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
+  write_fixture_provenance "$repo" "$head"
+  unset INSTALL_FAIL_AT
+
+  screen="$tmp/screen-fresh"
+  mkdir -p -- "$screen"
+  snapshot_tree "$screen" "$tmp/snap-screen-fresh"
+  : >"$INSTALL_LOG"
+  screen_stage="$(freeze_staging "$repo" "$screen")"
+  for f in llama-screen llama-screen.service screen.toml; do
+    [[ -f "$screen_stage/$f" ]] || {
+      echo "install self-test: $f was not staged" >&2
+      exit 1
+    }
+    [[ "$(show_staging_hashes "$screen_stage")" == *"$(sha256sum -- "$screen_stage/$f" | awk '{ print $1 }')  $screen_stage/$f"* ]] || {
+      echo "install self-test: staged hash of $f was not shown" >&2
+      exit 1
+    }
+  done
+  assert_eq "$(tr -d '[:space:]' <"$screen_stage/screen.mode")" "install" "absent screen.toml is installed"
+  run_expect_ok verify_staged_binary "$screen_stage"
+  printf 'tampered-screen\n' >"$screen_stage/llama-screen"
+  run_expect_fail verify_staged_binary "$screen_stage"
+  printf 'fake-screen\n' >"$screen_stage/llama-screen"
+  run_expect_ok verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+  printf 'tampered\n' >"$repo/target/release/llama-screen"
+  run_expect_fail verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
+  printf '\n# tampered\n' >>"$repo/packaging/llama-screen.service"
+  run_expect_fail verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+  cp -- "$ROOT/packaging/llama-screen.service" "$repo/packaging/llama-screen.service"
+  printf '\n# tampered\n' >>"$repo/packaging/screen.example.toml"
+  run_expect_fail verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+  cp -- "$ROOT/packaging/screen.example.toml" "$repo/packaging/screen.example.toml"
+  run_expect_ok verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+
+  screen_out="$(apply_from_staging "$screen_stage" "$screen" "$sys" "$head")"
+  assert_eq "$(cat -- "$(dest_path "$screen" /usr/local/libexec/llama-bored/llama-screen)")" \
+    "fake-screen" "installed llama-screen"
+  assert_eq "$(stat -c '%a' -- "$(dest_path "$screen" /usr/local/libexec/llama-bored/llama-screen)")" \
+    "755" "llama-screen mode"
+  cmp -s -- "$ROOT/packaging/llama-screen.service" \
+    "$(dest_path "$screen" /etc/systemd/system/llama-screen.service)" || {
+    echo "install self-test: llama-screen.service was not installed verbatim" >&2
+    exit 1
+  }
+  cmp -s -- "$ROOT/packaging/screen.example.toml" \
+    "$(dest_path "$screen" /etc/llama-bored/screen.toml)" || {
+    echo "install self-test: absent screen.toml was not installed from the example" >&2
+    exit 1
+  }
+  assert_eq "$(stat -c '%a' -- "$(dest_path "$screen" /etc/llama-bored/screen.toml)")" \
+    "644" "screen.toml mode"
+  screen_log="$(cat -- "$INSTALL_LOG")"
+  if [[ "$screen_log" =~ (enable|start|restart|reload-or)[^$'\n']*llama-screen ]]; then
+    echo "install self-test: the installer enabled or started llama-screen" >&2
+    printf '%s\n' "$screen_log" >&2
+    exit 1
+  fi
+  [[ "$screen_out" == *"llama-screen) is installed, not enabled"* \
+    && "$screen_out" == *"llama-screen check --config /etc/llama-bored/screen.toml"* \
+    && "$screen_out" == *"systemctl enable --now llama-screen"* \
+    && "$screen_out" == *"source = \"frame\""* \
+    && "$screen_out" == *"frame = \"/run/llama-screen/frame.rgb\""* ]] || {
+    echo "install self-test: next steps do not explain how to enable llama-screen" >&2
+    printf '%s\n' "$screen_out" >&2
+    exit 1
+  }
+  screen_section="$(rollback_section "$screen_out")"
+  [[ "$screen_section" == *"systemctl disable --now llama-screen.service"* \
+    && "$screen_section" == *"rm -f -- /usr/local/libexec/llama-bored/llama-screen"* \
+    && "$screen_section" == *"rm -f -- /etc/systemd/system/llama-screen.service"* \
+    && "$screen_section" == *"rm -f -- /etc/llama-bored/screen.toml"* ]] || {
+    echo "install self-test: rollback record does not cover the llama-screen files" >&2
+    printf '%s\n' "$screen_section" >&2
+    exit 1
+  }
+  local screen_disable_at screen_remove_at
+  screen_disable_at="$(grep -n -F -m 1 'systemctl disable --now llama-screen.service' <<<"$screen_section" | cut -d: -f1)"
+  screen_remove_at="$(grep -n -F -m 1 'rm -f -- /etc/systemd/system/llama-screen.service' <<<"$screen_section" | cut -d: -f1)"
+  if [[ "$screen_disable_at" -ge "$screen_remove_at" ]]; then
+    echo "install self-test: rollback removes the llama-screen unit before disabling it" >&2
+    exit 1
+  fi
+  assert_disable_first "$screen_out"
+  assert_rollback_order "$screen_out"
+  execute_printed_rollback "$screen_out" "$screen"
+  assert_same_tree "$screen" "$tmp/snap-screen-fresh" "llama-screen fresh rollback"
+  rm -rf -- "$screen_stage"
+
+  # An existing screen.toml is the operator's: kept, and never in the
+  # rollback. A reinstall over an existing renderer does not disable it.
+  screen="$tmp/screen-keep"
+  mkdir -p "$(dest_path "$screen" /etc/llama-bored)" \
+    "$(dest_path "$screen" /usr/local/libexec/llama-bored)" \
+    "$(dest_path "$screen" /etc/systemd/system)"
+  printf 'fps = 2\nwrite_frame = false\n' \
+    >"$(dest_path "$screen" /etc/llama-bored/screen.toml)"
+  printf 'old-screen\n' >"$(dest_path "$screen" /usr/local/libexec/llama-bored/llama-screen)"
+  cp -- "$ROOT/packaging/llama-screen.service" \
+    "$(dest_path "$screen" /etc/systemd/system/llama-screen.service)"
+  snapshot_tree "$screen" "$tmp/snap-screen-keep"
+  : >"$INSTALL_LOG"
+  screen_stage="$(freeze_staging "$repo" "$screen")"
+  assert_eq "$(tr -d '[:space:]' <"$screen_stage/screen.mode")" "keep" "existing screen.toml kept"
+  run_expect_ok verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+  printf '# edited after staging\n' >>"$(dest_path "$screen" /etc/llama-bored/screen.toml)"
+  run_expect_fail verify_staged_matches_disk "$screen_stage" "$repo" "$screen"
+  cp -- "$tmp/snap-screen-keep/etc/llama-bored/screen.toml" \
+    "$(dest_path "$screen" /etc/llama-bored/screen.toml)"
+  screen_out="$(apply_from_staging "$screen_stage" "$screen" "$sys" "$head")"
+  assert_eq "$(cat -- "$(dest_path "$screen" /etc/llama-bored/screen.toml)")" \
+    "$(printf 'fps = 2\nwrite_frame = false\n')" "operator screen.toml preserved"
+  assert_eq "$(cat -- "$(dest_path "$screen" /usr/local/libexec/llama-bored/llama-screen)")" \
+    "fake-screen" "llama-screen upgraded"
+  screen_section="$(rollback_section "$screen_out")"
+  [[ "$screen_section" != *"screen.toml"* \
+    && "$screen_section" != *"disable --now llama-screen"* \
+    && "$screen_section" == *"/usr/local/libexec/llama-bored/llama-screen.bak-"* ]] || {
+    echo "install self-test: upgrade rollback touches the kept screen.toml, disables the renderer, or loses the old binary" >&2
+    printf '%s\n' "$screen_section" >&2
+    exit 1
+  }
+  assert_rollback_order "$screen_out"
+  execute_printed_rollback "$screen_out" "$screen"
+  assert_eq "$(cat -- "$(dest_path "$screen" /usr/local/libexec/llama-bored/llama-screen)")" \
+    "old-screen" "rollback restored the previous llama-screen"
+  rm -rf -- "$screen_stage"
+
   # GitHub #6: no Kraken Z attached. Everything but kraken-lcd's unit, its
   # udev rules (71-, 93-) and its state dir is installed; no Kraken hidraw
   # check runs; the next steps never tell the
@@ -6467,6 +6733,7 @@ self_test() {
   printf 'fake-light\n' >"$repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   write_fixture_provenance "$repo" "$head"
   unset INSTALL_FAKE_AURA_PIN INSTALL_FAKE_AURA_STAT INSTALL_FAKE_KBD_PIN INSTALL_FAKE_KBD_STAT
   unset INSTALL_FAIL_AT
@@ -6550,7 +6817,7 @@ self_test() {
     "kraken-lcd was skipped: no NZXT Kraken Z (1e71:3008) is attached" \
     "attach the cooler and run sudo scripts/install.sh again" \
     "systemctl start llama-watch" \
-    "systemctl try-restart llama-watch llama-light llama-metrics llama-cast" \
+    "systemctl try-restart llama-watch llama-light llama-metrics llama-cast llama-screen" \
     "how to roll back"; do
     [[ "$nok_out" == *"$p"* ]] || {
       echo "install self-test: no-Kraken next steps are missing: $p" >&2

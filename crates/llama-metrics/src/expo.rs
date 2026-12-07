@@ -679,9 +679,19 @@ fn gpus(out: &mut Out, snap: &WireSnapshot) {
         "GPU device utilisation, percent."
     );
     gpu_family!(
+        mem_util_pct,
+        "llamabored_gpu_device_memory_utilization_percent",
+        "GPU device memory controller utilisation, percent."
+    );
+    gpu_family!(
         gpu_c,
         "llamabored_gpu_device_celsius",
         "GPU device temperature, Celsius."
+    );
+    gpu_family!(
+        mem_temp_c,
+        "llamabored_gpu_device_memory_celsius",
+        "GPU device memory temperature, Celsius."
     );
     gpu_family!(
         gpu_w,
@@ -702,6 +712,26 @@ fn gpus(out: &mut Out, snap: &WireSnapshot) {
         vram_total_bytes,
         "llamabored_gpu_device_memory_total_bytes",
         "GPU device total memory, bytes."
+    );
+    gpu_family!(
+        sm_mhz,
+        "llamabored_gpu_device_sm_clock_mhz",
+        "GPU device SM clock, MHz."
+    );
+    gpu_family!(
+        mem_mhz,
+        "llamabored_gpu_device_memory_clock_mhz",
+        "GPU device memory clock, MHz."
+    );
+    gpu_family!(
+        fan_pct,
+        "llamabored_gpu_device_fan_percent",
+        "GPU device fan speed, percent."
+    );
+    gpu_family!(
+        throttle_bits,
+        "llamabored_gpu_device_throttle_reasons",
+        "GPU device active clock throttle reason bitmask."
     );
 }
 
@@ -827,6 +857,33 @@ fn host(out: &mut Out, snap: &WireSnapshot) {
         "Swap total, bytes.",
         host.swap_total_bytes,
     );
+    out.gauge_opt(
+        "llamabored_thermal_strain_ratio",
+        "Normalized hottest thermal strain across sensors, 0 to 1.25; 1 is sustained heavy heat.",
+        ratio_of_pct(host.thermal_pct),
+    );
+    out.gauge_opt(
+        "llamabored_hottest_celsius",
+        "Raw hottest temperature across tracked sensors, degrees Celsius.",
+        host.hottest_c,
+    );
+    out.gauge_opt(
+        "llamabored_effort_ratio",
+        "Per-device busiest compute, memory-bandwidth, or power effort, 0 to 1.",
+        ratio_of_pct(host.effort_pct),
+    );
+    if let Some(wh) = host.energy_wh.filter(|v| v.is_finite() && *v >= 0.0) {
+        out.family(
+            "llamabored_energy_watt_hours_total",
+            "counter",
+            "Session energy integrated since watcher start, Watt-hours.",
+        );
+        out.sample(
+            "llamabored_energy_watt_hours_total",
+            &[],
+            &format!("{wh:.6}"),
+        );
+    }
 }
 
 /// Every per-model family (#71), labelled `model` and `engine`.

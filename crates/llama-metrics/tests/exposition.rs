@@ -1670,6 +1670,7 @@ fn individual_gpus_are_labelled_escaped_and_do_not_replace_legacy_metrics() {
         gpu_limit_w: None,
         vram_used_bytes: Some(1234),
         vram_total_bytes: None,
+        ..Default::default()
     }];
     let text = render(&Ok(snap), T0);
     assert!(text.contains("llamabored_gpu_device_utilization_percent{uuid=\"GPU-abc\\\\def\",pci=\"0000:05:00.0\",label=\"V100\",name=\"GPU \\\"two\\\"\"} 42\n"));
@@ -1680,5 +1681,55 @@ fn individual_gpus_are_labelled_escaped_and_do_not_replace_legacy_metrics() {
         .filter(|line| line.starts_with("llamabored_gpu_"))
     {
         assert!(text.lines().any(|candidate| candidate == line));
+    }
+}
+
+#[test]
+fn thermal_effort_energy_and_gpu_device_series_render() {
+    let mut snap = load("snapshot-loaded.json");
+    snap.host.thermal_pct = Some(125.0);
+    snap.host.hottest_c = Some(76.0);
+    snap.host.effort_pct = Some(42.0);
+    snap.host.energy_wh = Some(12.5);
+    snap.gpus = vec![llama_core::wire::GpuWire {
+        index: 0,
+        uuid: "GPU-t".into(),
+        pci: "0000:05:00.0".into(),
+        label: "T".into(),
+        name: "GPU T".into(),
+        mem_util_pct: Some(55.0),
+        mem_temp_c: Some(70.0),
+        sm_mhz: Some(1500),
+        mem_mhz: Some(7000),
+        fan_pct: Some(45),
+        throttle_bits: Some(16),
+        ..Default::default()
+    }];
+    let text = render(&Ok(snap), T0);
+
+    assert!(text.contains("# TYPE llamabored_thermal_strain_ratio gauge\n"));
+    assert!(text.contains("llamabored_thermal_strain_ratio 1.25\n"));
+    assert!(text.contains("llamabored_hottest_celsius 76\n"));
+    assert!(text.contains("llamabored_effort_ratio 0.42\n"));
+    assert!(text.contains("# TYPE llamabored_energy_watt_hours_total counter\n"));
+    assert!(text.contains("llamabored_energy_watt_hours_total 12.500000\n"));
+
+    let labels = r#"{uuid="GPU-t",pci="0000:05:00.0",label="T",name="GPU T"}"#;
+    for (metric, value) in [
+        ("llamabored_gpu_device_memory_utilization_percent", "55"),
+        ("llamabored_gpu_device_memory_celsius", "70"),
+        ("llamabored_gpu_device_sm_clock_mhz", "1500"),
+        ("llamabored_gpu_device_memory_clock_mhz", "7000"),
+        ("llamabored_gpu_device_fan_percent", "45"),
+        ("llamabored_gpu_device_throttle_reasons", "16"),
+    ] {
+        assert!(
+            text.contains(&format!("# TYPE {metric} gauge\n")),
+            "{metric}"
+        );
+        assert!(
+            text.contains(&format!("{metric}{labels} {value}\n")),
+            "missing {metric} {value}: {text}"
+        );
     }
 }

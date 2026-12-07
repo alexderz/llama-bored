@@ -32,6 +32,7 @@ fn host_ok() -> Host {
         cpu_psi_pct: None,
         swap_used_bytes: None,
         swap_total_bytes: None,
+        ..Default::default()
     }
 }
 
@@ -225,6 +226,7 @@ fn valid_snapshot_round_trips() {
         cpu_psi_pct: None,
         swap_used_bytes: None,
         swap_total_bytes: None,
+        ..Default::default()
     };
     empty.tokens.decoded_total = None;
     let bytes = to_json(&empty).expect("encode");
@@ -1689,6 +1691,7 @@ fn gpu_row(index: u32) -> wire::GpuWire {
         gpu_limit_w: Some(250.0),
         vram_used_bytes: Some(10),
         vram_total_bytes: Some(20),
+        ..Default::default()
     }
 }
 
@@ -1734,4 +1737,40 @@ fn gpu_schema_rejects_unbounded_or_invalid_rows() {
     snap.gpus[0] = gpu_row(0);
     snap.gpus[0].vram_total_bytes = Some(wire::MAX_MEM_BYTES + 1);
     assert!(validate(&snap).is_err());
+}
+
+#[test]
+fn thermal_and_effort_bounds_are_enforced() {
+    let mut snap = valid();
+    snap.host.thermal_pct = Some(wire::ACTIVITY_MAX_PCT + 0.1);
+    assert!(validate(&snap).is_err());
+    snap.host.thermal_pct = Some(wire::ACTIVITY_MAX_PCT);
+    assert!(validate(&snap).is_ok());
+
+    snap.host.thermal_source = Some("THÉRMAL".into());
+    assert!(validate(&snap).is_err());
+    snap.host.thermal_source = Some("x".repeat(wire::MAX_SOURCE_LABEL_CHARS + 1));
+    assert!(validate(&snap).is_err());
+    snap.host.thermal_source = Some("3090 76C".into());
+    assert!(validate(&snap).is_ok());
+
+    snap.host.effort_source = Some("3090 SM".into());
+    assert!(validate(&snap).is_ok());
+    snap.host.effort_source = Some("3090\tSM".into());
+    assert!(validate(&snap).is_err());
+    snap.host.effort_source = Some("x".repeat(wire::MAX_SOURCE_LABEL_CHARS + 1));
+    assert!(validate(&snap).is_err());
+}
+
+#[test]
+fn energy_watt_hours_bounds_are_enforced() {
+    let mut snap = valid();
+    snap.host.energy_wh = Some(f64::NAN);
+    assert!(validate(&snap).is_err());
+    snap.host.energy_wh = Some(-0.1);
+    assert!(validate(&snap).is_err());
+    snap.host.energy_wh = Some(wire::MAX_ENERGY_WH + 1.0);
+    assert!(validate(&snap).is_err());
+    snap.host.energy_wh = Some(wire::MAX_ENERGY_WH);
+    assert!(validate(&snap).is_ok());
 }

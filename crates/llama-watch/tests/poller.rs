@@ -31,7 +31,13 @@ fn watch(
     slots_max_bytes: u64,
     running_timeout_s: f64,
 ) -> ValidWatchConfig {
-    watch_with(port, max_name_chars, slots_max_bytes, running_timeout_s, "")
+    watch_with(
+        port,
+        max_name_chars,
+        slots_max_bytes,
+        running_timeout_s,
+        "[tty]\nshow_text = true\n",
+    )
 }
 
 fn watch_with(

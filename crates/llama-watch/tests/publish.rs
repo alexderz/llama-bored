@@ -289,6 +289,7 @@ fn metrics_extras_reach_the_wire() {
                 gpu_limit_w: Some(200.0),
                 vram_used_bytes: Some(100),
                 vram_total_bytes: Some(200),
+                ..Default::default()
             })
             .collect(),
         gpu_w: Some(312.5),
@@ -364,6 +365,7 @@ fn metrics_extras_reach_the_wire() {
         cpu_psi: None,
         swap_used_bytes: None,
         swap_total_bytes: None,
+        ..Default::default()
     };
     publisher
         .publish_with(&snap, &llama, &extras)
@@ -1317,4 +1319,45 @@ fn kv_reaches_the_wire_and_sets_the_fill() {
     );
     assert_eq!(m[2].kv_fill, Some(1.0));
     assert_eq!((m[3].kv, m[3].kv_fill), (None, Some(0.27)));
+}
+
+#[test]
+fn publish_dash_writes_validated_dash_json() {
+    let dir = scratch("dash");
+    let log = Capture::default();
+    let mut publisher = Publisher::open(&dir, log.clone()).expect("open publisher");
+    let dash = llama_core::dash::DashState {
+        host_name: "NODE".into(),
+        clock: "2026-12-06 18:11:30".into(),
+        state: "crunching".into(),
+        lanes: vec![llama_core::dash::DashLane {
+            id: "m0".into(),
+            name: "Qwen 35B".into(),
+            engine: "CUDA".into(),
+            active: true,
+            slots: vec![llama_core::dash::DashSlot {
+                id: "s0".into(),
+                phase: "DECODE".into(),
+                cached_pct: 10,
+                new_pct: 20,
+                out_pct: 30,
+                ctx_text: "1.2K/131K".into(),
+                rate_text: "42 out".into(),
+                beats: 42,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    publisher.publish_dash(&dash).expect("dash publish");
+
+    let bytes = std::fs::read(dir.join("dash.json")).expect("dash.json");
+    let parsed = llama_core::dash::parse_validated(&bytes).expect("valid dash.json");
+    assert_eq!(parsed.schema, llama_core::dash::DASH_SCHEMA);
+    assert_eq!(parsed.host_name, "NODE");
+    assert_eq!(parsed.state, "crunching");
+    assert_eq!(parsed.lanes.len(), 1);
+    assert_eq!(parsed.lanes[0].slots[0].id, "s0");
+    assert!(log.lines().is_empty(), "successful publish logs nothing");
 }

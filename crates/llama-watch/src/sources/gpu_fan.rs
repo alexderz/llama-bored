@@ -126,7 +126,12 @@ mod tests {
                 power_mw: None,
                 power_limit_mw: None,
             },
+            mem_util_pct: None,
             mem_temp_c: None,
+            sm_mhz: None,
+            mem_mhz: None,
+            fan_pct: None,
+            throttle_bits: None,
             fan_rpm: None,
             fan_pwm: None,
         }

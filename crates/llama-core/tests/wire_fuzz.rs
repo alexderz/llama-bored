@@ -24,6 +24,7 @@ fn sample() -> WireSnapshot {
                 gpu_limit_w: Some(250.0),
                 vram_used_bytes: Some(1_000),
                 vram_total_bytes: Some(32_000_000_000),
+                ..Default::default()
             },
             GpuWire {
                 index: 1,
@@ -37,6 +38,7 @@ fn sample() -> WireSnapshot {
                 gpu_limit_w: Some(350.0),
                 vram_used_bytes: Some(2_000),
                 vram_total_bytes: Some(24_000_000_000),
+                ..Default::default()
             },
         ],
         schema: 1,
@@ -70,6 +72,7 @@ fn sample() -> WireSnapshot {
             cpu_psi_pct: None,
             swap_used_bytes: None,
             swap_total_bytes: None,
+            ..Default::default()
         },
         ai: Ai {
             state: AiWire::Loaded,

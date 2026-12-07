@@ -70,6 +70,9 @@ pub const MAX_PATH_BYTES: usize = 255;
 /// The grid file llama-view reads. Used when `source` is `grid` and `grid`
 /// is omitted. Not opened in tty mode.
 pub const DEFAULT_GRID: &str = "/run/llama-watch-grid/grid";
+/// The raw 1920x1080 RGB24 frame file written by `llama-screen`. Used when
+/// `source` is `frame` and `frame` is omitted.
+pub const DEFAULT_FRAME: &str = llama_core::framefile::FRAME_PATH;
 
 /// Where the picture comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +81,8 @@ pub enum Source {
     Tty,
     /// The grid file, one RGB pair per cell.
     Grid,
+    /// Raw 1920x1080 RGB24 pixel frame rendered on CPU by `llama-screen` (content-free).
+    Frame,
 }
 
 impl Source {
@@ -87,6 +92,7 @@ impl Source {
         match self {
             Self::Tty => "tty",
             Self::Grid => "grid",
+            Self::Frame => "frame",
         }
     }
 }
@@ -197,10 +203,12 @@ pub enum ConfigError {
     Preroll,
     #[error("ffmpeg must be an absolute, normalised path of at most 255 bytes")]
     Ffmpeg,
-    #[error("source must be \"tty\" or \"grid\"")]
+    #[error("source must be \"tty\", \"grid\" or \"frame\"")]
     Source,
     #[error("grid must be an absolute, normalised path of at most 255 bytes")]
     Grid,
+    #[error("frame must be an absolute, normalised path of at most 255 bytes")]
+    Frame,
     #[error(
         "encoder must be \"auto\", \"libx264\", \"libopenh264\", \"h264_nvenc\", \"h264_qsv\", \"h264_vaapi\", \"h264_amf\" or \"h264_v4l2m2m\""
     )]
@@ -240,9 +248,12 @@ struct Raw {
     encoder: String,
     #[serde(default = "default_source")]
     source: String,
-    /// Present in either mode. Validated when set; opened only for `grid`.
+    /// Present in any mode. Validated when set; opened only for `grid`.
     #[serde(default)]
     grid: Option<String>,
+    /// Present in any mode. Validated when set; opened only for `frame`.
+    #[serde(default)]
+    frame: Option<String>,
     /// Absent in tty mode means [`Font::Hack12x24`]. Absent in grid mode
     /// means pick a shipped font from the grid's size.
     #[serde(default)]
@@ -338,6 +349,9 @@ pub struct Config {
     /// Absolute grid path. The default is [`DEFAULT_GRID`]. Opened only when
     /// [`Self::source`] is [`Source::Grid`].
     pub grid: PathBuf,
+    /// Absolute frame path. The default is [`DEFAULT_FRAME`]. Opened only when
+    /// [`Self::source`] is [`Source::Frame`].
+    pub frame: PathBuf,
     /// `None` in tty mode is [`Font::Hack12x24`]. `None` in grid mode picks
     /// a shipped font per frame size.
     pub font: Option<Font>,
@@ -410,6 +424,7 @@ impl Config {
         let source = match raw.source.as_str() {
             "tty" => Source::Tty,
             "grid" => Source::Grid,
+            "frame" => Source::Frame,
             _ => return Err(ConfigError::Source),
         };
         let grid = match raw.grid {
@@ -420,6 +435,15 @@ impl Config {
                 PathBuf::from(text)
             }
             None => PathBuf::from(DEFAULT_GRID),
+        };
+        let frame = match raw.frame {
+            Some(text) => {
+                if !clean_absolute(&text) || text.len() > MAX_PATH_BYTES {
+                    return Err(ConfigError::Frame);
+                }
+                PathBuf::from(text)
+            }
+            None => PathBuf::from(DEFAULT_FRAME),
         };
         Ok(Self {
             listen,
@@ -439,6 +463,7 @@ impl Config {
             encoder,
             source,
             grid,
+            frame,
             font: raw.font,
             palette: raw.palette,
         })
@@ -455,6 +480,7 @@ impl Config {
     #[must_use]
     pub fn fonts_to_load(&self) -> Vec<Font> {
         match (self.source, self.font) {
+            (Source::Frame, _) => Vec::new(),
             (Source::Grid, None) => Font::SHIPPED.to_vec(),
             (Source::Tty, None) => vec![Font::Hack12x24],
             (_, Some(font)) => vec![font],
@@ -577,7 +603,8 @@ fn interface_addr(text: Option<&str>, listen: Ipv4Addr) -> Result<Ipv4Addr, Conf
 pub enum WatchTextState {
     /// The file sets `show_text = false`.
     Off,
-    /// The file sets `show_text = true`, or omits it (llama-watch's default).
+    /// The file sets `show_text = true`, or omits it. An omitted key is
+    /// treated as on so a mixed-version install stays fail-closed.
     On,
     /// Missing, unreadable, or not a watch.toml this check can trust.
     Unknown(String),
@@ -594,7 +621,8 @@ pub enum StreamTextGate {
 
 /// Read `path` with [`crate::source::read_watch_config`]: `O_NOFOLLOW`, a
 /// regular file, at most [`MAX_CONFIG_BYTES`], then the text. Extra keys are
-/// ignored. A missing `[tty]` or `show_text` is [`WatchTextState::On`].
+/// ignored. A missing `[tty]` or `show_text` is [`WatchTextState::On`] so an
+/// omitted key stays fail-closed across mixed llama-watch versions.
 #[must_use]
 pub fn inspect_watch_show_text(path: &Path) -> WatchTextState {
     let text = match crate::source::read_watch_config(path) {
@@ -624,8 +652,9 @@ pub fn inspect_watch_show_text(path: &Path) -> WatchTextState {
 
 /// `stream_text` opts in to casting prompt and output text. Otherwise only
 /// positive proof of `[tty] show_text = false` is allowed. An explicit
-/// `show_text = true` (or the watch default) is refused. A missing,
-/// unreadable, or unparseable watch.toml is refused the same way.
+/// `show_text = true`, or an omitted key (a mixed-version install may still
+/// default it on), is refused. A missing, unreadable, or unparseable
+/// watch.toml is refused the same way.
 #[must_use]
 pub fn gate_stream_text(state: &WatchTextState, stream_text: bool) -> StreamTextGate {
     if stream_text {
@@ -634,7 +663,7 @@ pub fn gate_stream_text(state: &WatchTextState, stream_text: bool) -> StreamText
     match state {
         WatchTextState::Off => StreamTextGate::Allow,
         WatchTextState::On => StreamTextGate::Deny(format!(
-            "watch.toml has [tty] show_text enabled (default true; prompt and output text appear on tty11); set [tty] show_text = false in {WATCH_CONFIG_PATH} or stream_text = true in cast.toml"
+            "watch.toml has [tty] show_text enabled or omitted (prompt and output text may appear on tty11); set [tty] show_text = false in {WATCH_CONFIG_PATH} or stream_text = true in cast.toml"
         )),
         WatchTextState::Unknown(reason) => StreamTextGate::Deny(format!(
             "cannot confirm [tty] show_text = false in {WATCH_CONFIG_PATH} ({reason}); install watch.toml with show_text = false, or explicitly opt in with stream_text = true in cast.toml"

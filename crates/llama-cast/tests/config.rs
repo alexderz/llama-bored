@@ -598,7 +598,7 @@ fn watch_show_text_gates_the_stream() {
     assert_eq!(
         inspect_watch_show_text(&path),
         WatchTextState::On,
-        "an omitted [tty] is the watch default, which shows text"
+        "an omitted [tty] stays fail-closed for mixed-version safety"
     );
     std::fs::write(&path, "[tty]\nfont = \"12x24\"\n").unwrap();
     assert_eq!(inspect_watch_show_text(&path), WatchTextState::On);
@@ -637,7 +637,7 @@ fn watch_show_text_gates_the_stream() {
         StreamTextGate::Deny(message) => {
             assert!(!message.starts_with('/'), "{message}");
             assert!(message.contains("show_text enabled"), "{message}");
-            assert!(message.contains("default true"), "{message}");
+            assert!(message.contains("enabled or omitted"), "{message}");
             assert!(message.contains("prompt and output text"), "{message}");
             assert!(message.contains("tty11"), "{message}");
             assert!(message.contains(WATCH_CONFIG_PATH), "{message}");
@@ -675,4 +675,16 @@ fn a_linked_watch_config_is_unreadable() {
         "a symlink watch.toml must not be followed"
     );
     assert_eq!(inspect_watch_show_text(&real), WatchTextState::Off);
+}
+
+#[test]
+fn frame_source_config_parses_and_loads_zero_console_fonts() {
+    let text = "listen = \"127.0.0.1:19478\"\nallow = [\"127.0.0.1/32\"]\nsource = \"frame\"\nframe = \"/run/llama-screen/frame.rgb\"\n";
+    let cfg = Config::from_toml(text).expect("frame config");
+    assert_eq!(cfg.source, Source::Frame);
+    assert_eq!(
+        cfg.frame,
+        std::path::PathBuf::from("/run/llama-screen/frame.rgb")
+    );
+    assert!(cfg.fonts_to_load().is_empty());
 }

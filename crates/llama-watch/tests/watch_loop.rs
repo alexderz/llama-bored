@@ -347,7 +347,7 @@ fn write_errors_are_logged_once_per_transition() {
 
 #[test]
 fn the_layout_receives_a_capped_tail() {
-    let fx = Fixture::with_port("cap", 9, 256);
+    let fx = Fixture::with_text("cap");
     let models = Arc::new(Mutex::new(Vec::new()));
     let mut feed = Queue::default();
     feed.items
@@ -367,6 +367,39 @@ fn the_layout_receives_a_capped_tail() {
     let tail = models[0].out_lines.concat();
     assert_eq!(tail.chars().count(), 256);
     assert!(tail.chars().all(|ch| ch == 'x'));
+}
+
+#[test]
+fn omitting_show_text_keeps_the_out_panel_empty_despite_a_text_feed() {
+    // `tty.show_text` defaults to false. Even when the llama feed supplies
+    // output text, the OUT panel must stay empty so a mixed-version install
+    // never leaks text that the operator did not opt into.
+    let fx = Fixture::new("no-text-default");
+    let models = Arc::new(Mutex::new(Vec::new()));
+    let mut feed = Queue::default();
+    feed.items.push_back((
+        view_named("beta"),
+        detail_output(&"secret output ".repeat(20)),
+    ));
+    fx.drive(
+        feed,
+        fx.collector(),
+        OkPublish,
+        RecRender {
+            models: Arc::clone(&models),
+        },
+        RecNotify::default(),
+        StopAfter::new(1),
+        MemLog::new(),
+    );
+    let models = models.lock().expect("models").clone();
+    let model = models.last().expect("frame");
+    assert!(
+        model.out_lines.is_empty(),
+        "OUT text must stay hidden when show_text is omitted, got {:?}",
+        model.out_lines
+    );
+    assert_eq!(model.out_shown, 0);
 }
 
 #[test]
@@ -511,7 +544,7 @@ fn the_layout_receives_the_configured_rate_ceilings() {
 
 #[test]
 fn trimming_the_tail_head_rewinds_out_shown() {
-    let fx = Fixture::with_port("rewind", 9, 256);
+    let fx = Fixture::with_text("rewind");
     let models = Arc::new(Mutex::new(Vec::new()));
     let mut feed = Paced::default();
     let same = detail_output(&"a".repeat(256));
@@ -545,7 +578,7 @@ fn trimming_the_tail_head_rewinds_out_shown() {
 
 #[test]
 fn a_non_uniform_tail_rewinds_shown_by_the_dropped_prefix() {
-    let fx = Fixture::with_port("prose", 9, 256);
+    let fx = Fixture::with_text("prose");
     let models = Arc::new(Mutex::new(Vec::new()));
     let base = prose(256);
     let grown = format!("{base}XYZ");
@@ -578,7 +611,7 @@ fn a_non_uniform_tail_rewinds_shown_by_the_dropped_prefix() {
 
 #[test]
 fn a_growing_busy_slot_does_not_reset_shown_when_another_slot_is_stale() {
-    let fx = Fixture::with_port("slots", 9, 256);
+    let fx = Fixture::with_text("slots");
     let models = Arc::new(Mutex::new(Vec::new()));
     let mut feed = Paced::default();
     let stale = "STALE-TAIL";
@@ -618,7 +651,7 @@ fn a_growing_busy_slot_does_not_reset_shown_when_another_slot_is_stale() {
 
 #[test]
 fn two_busy_slots_growing_together_do_not_blank_the_out_panel() {
-    let fx = Fixture::with_port("both-busy", 9, 256);
+    let fx = Fixture::with_text("both-busy");
     let models = Arc::new(Mutex::new(Vec::new()));
     let mut feed = Paced::default();
     let first = detail_both_busy("AAAA", "BBBB");
@@ -658,7 +691,7 @@ fn two_busy_slots_growing_together_do_not_blank_the_out_panel() {
 
 #[test]
 fn a_new_request_with_no_shared_prefix_resets_shown() {
-    let fx = Fixture::with_port("fresh", 9, 256);
+    let fx = Fixture::with_text("fresh");
     let models = Arc::new(Mutex::new(Vec::new()));
     let mut feed = Paced::default();
     let first = detail_output("hello world");
@@ -1119,6 +1152,14 @@ prompt_ceiling_tps = 915
     )
 }
 
+/// The default config omits `show_text`, so the OUT panel stays empty. The
+/// tail-text tests opt in explicitly with `show_text = true`.
+fn config_text_with_text(port: u16, output_tail: u32) -> String {
+    let mut text = config_text(port, output_tail);
+    text.push_str("show_text = true\n");
+    text
+}
+
 struct Fixture {
     scratch: Scratch,
     config: ValidWatchConfig,
@@ -1131,11 +1172,25 @@ impl Fixture {
     }
 
     fn with_port(label: &str, port: u16, tail: u32) -> Self {
+        Self::with_port_text(label, port, tail, false)
+    }
+
+    /// Opts the OUT panel's text feed on (`tty.show_text = true`).
+    fn with_text(label: &str) -> Self {
+        Self::with_port_text(label, 9, 256, true)
+    }
+
+    fn with_port_text(label: &str, port: u16, tail: u32, show_text: bool) -> Self {
         let scratch = Scratch::new(label);
         let proc_dir = ProcDir::new(&scratch);
         let roots = proc_dir.roots();
         let cfg = scratch.path().join("watch.toml");
-        std::fs::write(&cfg, config_text(port, tail)).expect("toml");
+        let text = if show_text {
+            config_text_with_text(port, tail)
+        } else {
+            config_text(port, tail)
+        };
+        std::fs::write(&cfg, text).expect("toml");
         let config = Config::load_validated(&cfg, 8).expect("config");
         Self {
             scratch,
@@ -1667,6 +1722,9 @@ fn blank_sample(mono: Instant, wall: SystemTime) -> WatchSample {
         temps: None,
         gpu_processes: llama_watch::collector::GpuProcesses::default(),
         host_io: llama_watch::sources::hostio::HostIo::default(),
+        thermal: llama_watch::thermal::ThermalState::default(),
+        effort: llama_watch::thermal::EffortState::default(),
+        energy_wh: None,
     }
 }
 

@@ -29,11 +29,19 @@ pub enum Metric {
     CpuTemp,
     /// `mem_pct`.
     Mem,
+    /// `thermal_pct` (normalized hottest thermal strain, 0..=125), falling back to `activity_pct`.
+    Thermal,
+    /// `hottest_c` (raw max °C across tracked sensors).
+    HottestC,
+    /// Hottest GPU die temperature across `snapshot.gpus`, else `host.gpu_c`.
+    GpuHotC,
+    /// `effort_pct` (per-device busiest compute/bandwidth/power effort, 0..=100).
+    Effort,
 }
 
 impl Metric {
     /// Every metric with its config name.
-    pub const ALL: [(&'static str, Metric); 10] = [
+    pub const ALL: [(&'static str, Metric); 14] = [
         ("activity", Metric::Activity),
         ("gpu", Metric::Gpu),
         ("cpu", Metric::Cpu),
@@ -44,10 +52,14 @@ impl Metric {
         ("gpu_temp", Metric::GpuTemp),
         ("cpu_temp", Metric::CpuTemp),
         ("mem", Metric::Mem),
+        ("thermal", Metric::Thermal),
+        ("hottest", Metric::HottestC),
+        ("gpu_hot", Metric::GpuHotC),
+        ("effort", Metric::Effort),
     ];
 
     /// Other accepted names: the snapshot's own field names.
-    pub const ALIASES: [(&'static str, Metric); 10] = [
+    pub const ALIASES: [(&'static str, Metric); 14] = [
         ("activity_pct", Metric::Activity),
         ("gpu_pct", Metric::Gpu),
         ("cpu_pct", Metric::Cpu),
@@ -58,6 +70,10 @@ impl Metric {
         ("coolant_c", Metric::Coolant),
         ("gpu_c", Metric::GpuTemp),
         ("cpu_c", Metric::CpuTemp),
+        ("thermal_pct", Metric::Thermal),
+        ("hottest_c", Metric::HottestC),
+        ("gpu_hot_c", Metric::GpuHotC),
+        ("effort_pct", Metric::Effort),
     ];
 
     /// Parse a config name or alias.
@@ -97,10 +113,13 @@ impl Metric {
             | Metric::Cpu
             | Metric::CpuTopk
             | Metric::Load
-            | Metric::Mem => (0.0, 100.0),
+            | Metric::Mem
+            | Metric::Thermal
+            | Metric::Effort => (0.0, 100.0),
             Metric::TokensRate => (0.0, 100.0),
             Metric::Coolant => (25.0, 45.0),
-            Metric::GpuTemp => (30.0, 85.0),
+            Metric::GpuTemp | Metric::HottestC => (30.0, 85.0),
+            Metric::GpuHotC => (35.0, 80.0),
             Metric::CpuTemp => (30.0, 90.0),
         }
     }
@@ -121,6 +140,15 @@ impl Metric {
             Metric::GpuTemp => host.gpu_c,
             Metric::CpuTemp => host.cpu_c,
             Metric::Mem => host.mem_pct,
+            Metric::Thermal => host.thermal_pct.or(host.activity_pct).or(host.load_pct),
+            Metric::HottestC => host.hottest_c.or(host.gpu_c),
+            Metric::GpuHotC => snapshot
+                .gpus
+                .iter()
+                .filter_map(|g| g.gpu_c)
+                .reduce(f32::max)
+                .or(host.gpu_c),
+            Metric::Effort => host.effort_pct.or(host.load_pct),
         }
     }
 }

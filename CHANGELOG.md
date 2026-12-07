@@ -6,6 +6,19 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+### Added
+
+- `llama-screen`: pure-CPU 1920x1080 telemetry dashboard renderer (`tiny-skia` + `fontdue`) with zero GPU compute and zero extra compute VRAM. Renders a five-zone rounded-corner interface built around Speed, Effort, and Yield (outcome per effort), multi-model kinetic activity lanes (slots and live token-cadence waveforms without prompt or response text), per-GPU hardware cards (SM and memory-bandwidth utilisation, clocks, VRAM, power, temperature, and throttle badges), a dual-track synchronized timeline with Thermal Strain overlay and Yield heatmap strip, and a content-free recent requests ledger. Outputs directly to Linux DRM/KMS dumb buffers and atomically publishes `/run/llama-screen/frame.rgb` for `llama-cast`.
+- Normalized Thermal Strain (`host.thermal_pct`, 0–125 %, calibrated 100 % sustained heavy / 125 % blazing peak across GPUs, CPU, coolant, NVMe, and board sensors), raw hottest temperature (`host.hottest_c`), per-device Compute Effort (`host.effort_pct`), and monotonic session energy (`host.energy_wh`) added to snapshot schema v1, alongside per-GPU NVML memory controller utilisation, SM/memory clocks, fan speed, memory temperature, and throttle reason bits.
+- Content-free dashboard telemetry file (`/run/llama-watch/dash.json`) published atomically alongside `snapshot.json`.
+- `llama-light`: new `thermal` (`thermal_pct`), `hottest` (`hottest_c`), `gpu_hot` (`gpu_hot_c`), and `effort` (`effort_pct`) metrics so heated-bar LED strips can follow normalized thermal strain using existing color stops.
+- `llama-metrics`: exports `llamabored_thermal_strain_ratio`, `llamabored_hottest_celsius`, `llamabored_effort_ratio`, `llamabored_energy_watt_hours_total`, and per-GPU memory utilisation, memory temperature, SM/memory clocks, fan percent, and throttle reason series.
+- `llama-cast`: new `source = "frame"` mode reads raw 1920x1080 RGB24 frames written by `llama-screen` straight into `ffmpeg` with zero new dependencies, preserving S18.
+
+### Changed
+
+- `llama-watch`: `[tty] show_text` now defaults to `false` (content-free by default; prompt and response text remain off unless explicitly enabled).
+
 ## 0.8.0 — 2026-12-06
 
 Hardened installer provenance and root-controlled staging, loopback-first defaults and stream limits for `llama-cast` and `llama-metrics`, multi-GPU telemetry and per-GPU dashboard rows, and burst-engine prefill and scroll fixes.

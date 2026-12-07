@@ -1,0 +1,73 @@
+# llama-screen: the content-free Telemetry Engine dashboard, rendered on the
+# CPU (tiny-skia + fontdue) at 1920x1080 and written either to a Linux
+# DRM/KMS dumb buffer or to the atomic `/run/llama-screen/frame.rgb` that
+# llama-cast streams with `source = "frame"`. Reads only the validated,
+# content-free `/run/llama-watch/snapshot.json` and `dash.json`; it reads no
+# prompt or output text and opens no network socket.
+# Installed by install.sh, never enabled by it.
+[Unit]
+Description=Llama Screen - pure-CPU 1080p telemetry dashboard (DRM dumb buffer + cast frame)
+After=llama-watch.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=llama-screen
+Group=llama-view
+SupplementaryGroups=llama-watch video
+RuntimeDirectory=llama-screen
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/libexec/llama-bored/llama-screen run --config /etc/llama-bored/screen.toml
+Restart=on-failure
+# Exit 2 is an unusable config at start; restarting cannot fix it.
+RestartPreventExitStatus=2
+RestartSec=3
+WatchdogSec=15
+TimeoutStopSec=5
+# 0640 frames are group-readable by llama-cast (llama-view); no world access.
+UMask=0027
+
+# --- privilege
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# --- filesystem: reads the content-free snapshot/dash/config, writes only
+# frames. /sys is hidden; DRM modes are queried through /dev/dri.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/run/llama-watch
+InaccessiblePaths=/sys
+
+# --- devices: only a DRM render/primary node (dumb buffers, no GPU compute)
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+
+# --- network: none
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target
