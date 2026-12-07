@@ -72,10 +72,16 @@ brightness_max = 100      # 0..=100 %. A cap on every key
 #               "Number Pad 7", "Up Arrow", "Media Mute", ... A range runs
 #               row by row, left to right. [keyboard] enabled = true first.
 #   metric      activity (default) | gpu | cpu | cpu_topk | load | tokens_rate
-#               mem | coolant | gpu_temp | cpu_temp (degrees C). The
-#               snapshot's field names work too: activity_pct, gpu_pct,
-#               cpu_pct, cpu_topk_pct, load_pct, mem_pct, tokens_per_s,
-#               coolant_c, gpu_c, cpu_c.
+#               mem | coolant | gpu_temp | cpu_temp (degrees C) | thermal |
+#               hottest | gpu_hot | effort. The snapshot's field names work
+#               too: activity_pct, gpu_pct, cpu_pct, cpu_topk_pct, load_pct,
+#               mem_pct, tokens_per_s, coolant_c, gpu_c, cpu_c, thermal_pct,
+#               hottest_c, gpu_hot_c, effort_pct.
+#               thermal is the hottest normalized sensor strain (0-125 %;
+#               100 = sustained heavy heat, 125 = blazing peak); hottest is
+#               that sensor in degrees C; gpu_hot is the hottest GPU in
+#               degrees C (multi-GPU hosts); effort is the busiest single
+#               device's compute / memory-bandwidth / power effort (0-100 %).
 #               activity is the LCD's power-weighted activity (0-125);
 #               tokens_rate is decoded tokens/s from the watcher's counter;
 #               decoded_total is that counter itself (style = "gate" only).

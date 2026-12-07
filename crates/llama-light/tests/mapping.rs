@@ -337,3 +337,21 @@ fn fade_mixes_each_led_toward_the_target() {
         mix(hex(0xFF0000), hex(0x000000), 0.5)
     );
 }
+
+#[test]
+fn thermal_hottest_gpu_hot_and_effort_metrics_read_snapshot() {
+    let mut snap = snap(1, SEC);
+    snap.host.thermal_pct = Some(117.1);
+    snap.host.hottest_c = Some(76.2);
+    snap.host.effort_pct = Some(93.0);
+    snap.host.gpu_c = Some(76.0);
+    assert_eq!(Metric::from_name("thermal"), Some(Metric::Thermal));
+    assert_eq!(Metric::from_name("thermal_pct"), Some(Metric::Thermal));
+    assert_eq!(Metric::from_name("hottest_c"), Some(Metric::HottestC));
+    assert_eq!(Metric::from_name("gpu_hot_c"), Some(Metric::GpuHotC));
+    assert_eq!(Metric::from_name("effort"), Some(Metric::Effort));
+    assert_eq!(Metric::Thermal.read(&snap, None), Some(117.1));
+    assert_eq!(Metric::HottestC.read(&snap, None), Some(76.2));
+    assert_eq!(Metric::GpuHotC.read(&snap, None), Some(76.0));
+    assert_eq!(Metric::Effort.read(&snap, None), Some(93.0));
+}

@@ -2,7 +2,9 @@
 
 pub mod backend;
 pub mod color;
+pub mod dash;
 pub mod detail;
+pub mod framefile;
 pub mod glyph;
 pub mod gridfile;
 pub mod log;

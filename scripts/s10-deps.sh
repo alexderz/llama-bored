@@ -71,6 +71,36 @@ cast_forbidden=(
   tiny-skia
 )
 
+# S20: llama-screen (the pure-CPU 1080p renderer) has its own pin,
+# scripts/s20-screen-allow.txt. It legitimately needs the render stack
+# (tiny-skia, fontdue, png, drm), so those are allowed here; the denylist
+# forbids everything that would make it reach the network, a GPU runtime,
+# USB/HID, or another workspace binary.
+screen_forbidden=(
+  "${forbidden[@]}"
+  kraken-lcd
+  llama-light
+  llama-metrics
+  llama-view
+  llama-cast
+  nusb
+  rusb
+  hidapi
+  i2cdev
+  i2c-linux
+  nvml-wrapper-sys
+  tokio
+  hyper
+  axum
+  tiny_http
+  prometheus
+  socket2
+  mio
+  image
+  ffmpeg-next
+  ffmpeg-sys-next
+)
+
 # Print tree lines whose package name is forbidden. Empty output is a pass.
 # The name is the first field of `cargo tree --prefix none`, so `http-body`
 # is not `http` and `ureq-proto` is not `ureq`.
@@ -201,6 +231,28 @@ s10_self_test() {
     printf '%s\n' "${hits}" >&2
     exit 1
   fi
+
+  for crate in "${screen_forbidden[@]}"; do
+    planted=$(printf '%s\n' "llama-screen v0.1.0" "${crate} v9.9.9" "llama-core v0.1.0")
+    hits="$(s10_hits screen_forbidden <<<"${planted}")"
+    if [[ -z "${hits}" ]]; then
+      echo "S20 self-test: planted ${crate} in llama-screen was allowed" >&2
+      exit 1
+    fi
+  done
+  planted=$(printf '%s\n' \
+    "llama-screen v0.1.0" \
+    "tiny-skia-lookalike v0.1.0" \
+    "fontdue-lookalike v0.1.0" \
+    "png-lookalike v0.1.0" \
+    "tokio-lookalike v0.1.0" \
+    "rustix v1.0.0")
+  hits="$(s10_hits screen_forbidden <<<"${planted}")"
+  if [[ -n "${hits}" ]]; then
+    echo "S20 self-test: lookalike crates were rejected in llama-screen:" >&2
+    printf '%s\n' "${hits}" >&2
+    exit 1
+  fi
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -273,6 +325,21 @@ cast_allow="${root}/scripts/s18-cast-allow.txt"
 added="$(s10_added_names "${cast_allow}" <<<"${cast_tree}")"
 if [[ -n "${added}" ]]; then
   echo "S18: llama-cast gained a normal dependency that is not in scripts/s18-cast-allow.txt; review it before adding:" >&2
+  printf '%s\n' "${added}" >&2
+  exit 1
+fi
+
+screen_tree="$(cargo tree -p llama-screen -e normal --locked --prefix none)"
+hits="$(s10_hits screen_forbidden <<<"${screen_tree}")"
+if [[ -n "${hits}" ]]; then
+  echo "S20: llama-screen normal dependency tree contains a forbidden crate:" >&2
+  printf '%s\n' "${hits}" >&2
+  exit 1
+fi
+screen_allow="${root}/scripts/s20-screen-allow.txt"
+added="$(s10_added_names "${screen_allow}" <<<"${screen_tree}")"
+if [[ -n "${added}" ]]; then
+  echo "S20: llama-screen gained a normal dependency that is not in scripts/s20-screen-allow.txt; review it before adding:" >&2
   printf '%s\n' "${added}" >&2
   exit 1
 fi

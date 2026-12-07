@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use llama_core::backend::{EngineStats, KvUsage};
+use llama_core::dash::{self, DashState};
 use llama_core::detail::{self, MAX_FULL_NAME_CHARS};
 use llama_core::log::{self, Priority, Sink};
 use llama_core::names::{sanitize, sanitize_wire};
@@ -30,6 +31,8 @@ use thiserror::Error;
 
 const TMP_NAME: &str = "snapshot.json.tmp";
 const FINAL_NAME: &str = "snapshot.json";
+const DASH_TMP_NAME: &str = "dash.json.tmp";
+const DASH_FINAL_NAME: &str = "dash.json";
 
 /// Why a snapshot was not published.
 #[derive(Debug, Error)]
@@ -103,6 +106,18 @@ pub struct Extras {
     /// Swap used and total, bytes.
     pub swap_used_bytes: Option<u64>,
     pub swap_total_bytes: Option<u64>,
+    /// Calibrated Thermal Strain, 0..=125 %.
+    pub thermal_pct: Option<f32>,
+    /// Winning thermal sensor label (for example `"3090 76C"`).
+    pub thermal_source: Option<String>,
+    /// Raw hottest temperature across tracked sensors, °C.
+    pub hottest_c: Option<f32>,
+    /// Per-device busiest Compute Effort, 0..=100 %.
+    pub effort_pct: Option<f32>,
+    /// Winning effort source label (for example `"3090 SM"`).
+    pub effort_source: Option<String>,
+    /// Monotonic session energy, Watt-hours.
+    pub energy_wh: Option<f64>,
 }
 
 /// One shown fan: `(chip, channel, label, rpm, pwm 0..=255)` (#74).
@@ -215,15 +230,45 @@ impl<L: Sink> Publisher<L> {
         Ok(())
     }
 
+    /// Validate and atomically replace `dash.json` in the snapshot directory.
+    ///
+    /// Used by `llama-screen` (the CPU 1080p renderer). Failure leaves the
+    /// previous file untouched and never affects `snapshot.json`.
+    pub fn publish_dash(&mut self, dash: &DashState) -> Result<(), PublishError> {
+        let mut dash = dash.clone();
+        dash.schema = dash::DASH_SCHEMA;
+        dash.run_id = self.run_id;
+        dash.seq = self.seq;
+        dash.t_mono_ns = mono_ns();
+        if dash::validate(&dash).is_err() {
+            return Err(PublishError::Invalid(WireError::Encode));
+        }
+        let bytes = dash::to_json(&dash).map_err(|_| PublishError::Invalid(WireError::Encode))?;
+        if bytes.len() > dash::DASH_MAX_BYTES {
+            return Err(PublishError::TooLarge);
+        }
+        self.write_replace_named(DASH_TMP_NAME, DASH_FINAL_NAME, &bytes)?;
+        Ok(())
+    }
+
     fn write_replace(&self, bytes: &[u8]) -> Result<(), PublishError> {
-        match rustix::fs::unlinkat(&self.dir, TMP_NAME, rustix::fs::AtFlags::empty()) {
+        self.write_replace_named(TMP_NAME, FINAL_NAME, bytes)
+    }
+
+    fn write_replace_named(
+        &self,
+        tmp_name: &str,
+        final_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), PublishError> {
+        match rustix::fs::unlinkat(&self.dir, tmp_name, rustix::fs::AtFlags::empty()) {
             Ok(()) => {}
             Err(rustix::io::Errno::NOENT) => {}
             Err(err) => return Err(PublishError::Write(IoError::from(err))),
         }
         let file = rustix::fs::openat(
             &self.dir,
-            TMP_NAME,
+            tmp_name,
             rustix::fs::OFlags::WRONLY
                 | rustix::fs::OFlags::CREATE
                 | rustix::fs::OFlags::EXCL
@@ -236,7 +281,7 @@ impl<L: Sink> Publisher<L> {
             .map_err(|err| PublishError::Write(IoError::from(err)))?;
         write_full(&file, bytes)?;
         drop(file);
-        rustix::fs::renameat(&self.dir, TMP_NAME, &self.dir, FINAL_NAME)
+        rustix::fs::renameat(&self.dir, tmp_name, &self.dir, final_name)
             .map_err(|err| PublishError::Write(IoError::from(err)))?;
         Ok(())
     }
@@ -327,6 +372,16 @@ pub fn build(
             cpu_psi_pct: psi(extras.cpu_psi),
             swap_used_bytes: mem_bytes(extras.swap_used_bytes),
             swap_total_bytes: mem_bytes(extras.swap_total_bytes),
+            thermal_pct: clamp_activity(extras.thermal_pct),
+            thermal_source: source_label(extras.thermal_source.as_deref()),
+            hottest_c: extras
+                .hottest_c
+                .filter(|v| v.is_finite() && (-20.0..=150.0).contains(v)),
+            effort_pct: clamp_pct(extras.effort_pct),
+            effort_source: source_label(extras.effort_source.as_deref()),
+            energy_wh: extras
+                .energy_wh
+                .filter(|v| v.is_finite() && (0.0..=wire::MAX_ENERGY_WH).contains(v)),
         },
         ai: ai_of(snapshot, extras),
         tokens: Tokens {
@@ -372,8 +427,14 @@ fn gpus_of(rows: &[wire::GpuWire]) -> Vec<wire::GpuWire> {
         row.gpu_pct = row
             .gpu_pct
             .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+        row.mem_util_pct = row
+            .mem_util_pct
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
         row.gpu_c = row
             .gpu_c
+            .filter(|v| v.is_finite() && (-20.0..=150.0).contains(v));
+        row.mem_temp_c = row
+            .mem_temp_c
             .filter(|v| v.is_finite() && (-20.0..=150.0).contains(v));
         row.gpu_w = row
             .gpu_w
@@ -383,6 +444,9 @@ fn gpus_of(rows: &[wire::GpuWire]) -> Vec<wire::GpuWire> {
             .filter(|v| v.is_finite() && (0.0..=wire::MAX_WATTS).contains(v));
         row.vram_used_bytes = mem_bytes(row.vram_used_bytes);
         row.vram_total_bytes = mem_bytes(row.vram_total_bytes);
+        row.sm_mhz = row.sm_mhz.filter(|m| *m <= wire::MAX_SM_MHZ);
+        row.mem_mhz = row.mem_mhz.filter(|m| *m <= wire::MAX_MEM_MHZ);
+        row.fan_pct = row.fan_pct.filter(|f| *f <= 100);
         out.push(row);
     }
     if out.len() < 2 {
@@ -412,6 +476,11 @@ fn watts(value: Option<f64>) -> Option<f32> {
 
 fn mem_bytes(value: Option<u64>) -> Option<u64> {
     value.filter(|b| *b <= wire::MAX_MEM_BYTES)
+}
+
+fn source_label(raw: Option<&str>) -> Option<String> {
+    let clean = sanitize(raw?, wire::MAX_SOURCE_LABEL_CHARS);
+    (!clean.trim().is_empty() && clean.is_ascii()).then_some(clean)
 }
 
 /// Fans in panel order; a chip, channel or label the wire refuses is
@@ -848,6 +917,7 @@ mod gpu_output_tests {
             gpu_limit_w: Some(200.0),
             vram_used_bytes: Some(1),
             vram_total_bytes: Some(2),
+            ..Default::default()
         }
     }
 

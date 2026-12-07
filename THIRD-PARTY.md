@@ -28,3 +28,12 @@ The console fonts `packaging/fonts/llama-hack-12x24.psfu`,
 `packaging/fonts/llama-hack-10x18.psfu` and
 `packaging/fonts/llama-hack-9x18.psfu` are rendered from Hack Regular.
 Their licence is [packaging/fonts/LICENSE.Hack](packaging/fonts/LICENSE.Hack).
+
+## DejaVu Sans Mono
+
+`llama-screen` bundles `crates/llama-screen/assets/fonts/DejaVuSansMono.ttf`
+and `crates/llama-screen/assets/fonts/DejaVuSansMono-Bold.ttf` so its 1080p
+dashboard rasterises without a system font. DejaVu changes are in the public
+domain; the Bitstream Vera base and the imported Arev glyphs keep their
+notices. The full licence text is
+[crates/llama-screen/assets/fonts/LICENSE](crates/llama-screen/assets/fonts/LICENSE).

@@ -40,6 +40,7 @@ use crate::tty::sanitize::sanitize;
 use crate::tty::term::{self, ConsoleBlank, Term};
 use crate::tty::writer::FrameWriter;
 use llama_core::backend::{self, Backend, KvUsage};
+use llama_core::dash::DashState;
 use llama_core::log::{self, Priority, Sink};
 use llama_core::sample::{AiState, LlamaView, ModelInfo, Snapshot, SourceId};
 use llama_core::wire::{SourceWire, Sources};
@@ -102,6 +103,11 @@ pub trait PublishStep {
         llama: &LlamaView,
         extras: &Extras,
     ) -> Result<(), PublishError>;
+
+    /// Validate and publish content-free dashboard telemetry (`dash.json`).
+    fn publish_dash(&mut self, _dash: &DashState) -> Result<(), PublishError> {
+        Ok(())
+    }
 }
 
 /// Step 4. Builds nothing itself: the loop has already mapped the [`TtyModel`].
@@ -138,6 +144,10 @@ impl<L: Sink> PublishStep for Publisher<L> {
         extras: &Extras,
     ) -> Result<(), PublishError> {
         Publisher::publish_with(self, snapshot, llama, extras)
+    }
+
+    fn publish_dash(&mut self, dash: &DashState) -> Result<(), PublishError> {
+        Publisher::publish_dash(self, dash)
     }
 }
 
@@ -486,8 +496,13 @@ struct TickState {
     /// Each model's context size by llama-swap key, kept after it unloads
     /// so its RECENT rows keep their scale (#75).
     ctx_sizes: BTreeMap<String, u64>,
+    /// True while `dash.json` writes are failing, so one line is logged per
+    /// failure transition (mirrors `write_down`).
+    dash_write_logged: bool,
     /// Last non-zero decode rate for the dim GEN digits (#163).
     gen_last: Option<f64>,
+    /// Rolling history for `dash.json` (timeline thermal/yield + lane cadence).
+    dash_history: crate::dash_out::DashHistory,
     /// Last non-zero READ rate for the dim READ digits (DER-451).
     prompt_last: Option<f64>,
     /// IN/OUT burst scroll (#188).
@@ -539,8 +554,10 @@ impl TickState {
             starting_since: HashMap::new(),
             flights: crate::inflight::Tracker::default(),
             ctx_sizes: BTreeMap::new(),
+            dash_write_logged: false,
             gen_last: None,
             prompt_last: None,
+            dash_history: crate::dash_out::DashHistory::default(),
             motion: crate::tty::scroll::Motion::default(),
             pin: crate::slots::StreamPin::default(),
         }
@@ -630,6 +647,37 @@ fn tick_once<Feed, Samp, Pub, Rend, Clk, Ntf, Stp, Lg>(
     state.ctx_history.record(mono, &running, &held);
     let zone = input.clock.zone(mono);
     let model = tty_model(&sample, state, mono, wall, zone, ctx);
+    if state.dash_history.should_publish(mono) {
+        let dash = crate::dash_out::build(
+            &sample,
+            &state.llama,
+            &state.detail,
+            &model,
+            &mut state.dash_history,
+            mono,
+            wall,
+            input.started,
+        );
+        match input.publisher.publish_dash(&dash) {
+            Ok(()) => {
+                if state.dash_write_logged {
+                    log::emit(&mut input.log, Priority::Info, "dash write recovered");
+                    state.dash_write_logged = false;
+                }
+                state.dash_history.mark_published(mono);
+            }
+            Err(err) => {
+                if !state.dash_write_logged {
+                    log::emit(
+                        &mut input.log,
+                        Priority::Err,
+                        &format!("dash write failed: {err}"),
+                    );
+                    state.dash_write_logged = true;
+                }
+            }
+        }
+    }
     note_draw(input, state, &model, mono);
 }
 
@@ -2861,11 +2909,17 @@ fn publish_extras(sample: &WatchSample, tick: &TickState, ctx: &FrameCtx) -> Ext
                         .clone()
                         .unwrap_or_else(|| gpu.label.clone()),
                     gpu_pct: gpu.util_pct,
+                    mem_util_pct: gpu.mem_util_pct,
                     gpu_c: gpu.temp_c,
+                    mem_temp_c: gpu.mem_temp_c,
                     gpu_w: gpu.extra.power_mw.map(|mw| mw as f32 / 1000.0),
                     gpu_limit_w: gpu.extra.power_limit_mw.map(|mw| mw as f32 / 1000.0),
                     vram_used_bytes: gpu.extra.vram_used,
                     vram_total_bytes: gpu.extra.vram_total,
+                    sm_mhz: gpu.sm_mhz,
+                    mem_mhz: gpu.mem_mhz,
+                    fan_pct: gpu.fan_pct,
+                    throttle_bits: gpu.throttle_bits,
                 })
                 .collect()
         } else {
@@ -2928,6 +2982,12 @@ fn publish_extras(sample: &WatchSample, tick: &TickState, ctx: &FrameCtx) -> Ext
         cpu_psi: sample.host_io.cpu_psi,
         swap_used_bytes: sample.host_io.swap_used_bytes,
         swap_total_bytes: sample.host_io.swap_total_bytes,
+        thermal_pct: sample.thermal.thermal_pct,
+        thermal_source: sample.thermal.thermal_source.clone(),
+        hottest_c: sample.thermal.hottest_c,
+        effort_pct: sample.effort.effort_pct,
+        effort_source: sample.effort.effort_source.clone(),
+        energy_wh: sample.energy_wh,
     }
 }
 
@@ -4393,7 +4453,10 @@ mod tests {
 
     #[test]
     fn llama_disabled_draws_no_llama_at_once() {
-        let model = one_frame("no-llama", "[llama]\nenabled = false\n");
+        let model = one_frame(
+            "no-llama",
+            "[llama]\nenabled = false\n[tty]\nshow_text = true\n",
+        );
         assert_eq!(model.state, WatchState::NoLlama);
         assert_eq!(model.model_name, "--");
         assert_eq!(model.slots_line, "--");
@@ -4519,15 +4582,16 @@ mod tests {
 
     #[test]
     fn text_off_keeps_prompt_and_output_out_of_the_model_and_every_cell() {
-        // Control: with text on the same feed does reach the frame.
-        let on = secret_frame("text-on", "");
+        // Control: with text explicitly on the same feed does reach the frame.
+        let on = secret_frame("text-on", "[tty]\nshow_text = true\n");
         assert!(on.show_text);
         assert!(
             format!("{on:?}").contains(SECRET_OUT),
             "control frame lost the text"
         );
 
-        let off = secret_frame("text-off", "[tty]\nshow_text = false\n");
+        // Default (`show_text = false`) keeps prompt and output out of every cell.
+        let off = secret_frame("text-off", "");
         assert!(!off.show_text);
         let dump = format!("{off:?}");
         assert!(!dump.contains("SECRET"), "llama text in the model: {dump}");
@@ -4709,6 +4773,7 @@ mod tests {
             },
             label: label.to_owned(),
             util_pct: Some(1.0),
+            mem_util_pct: None,
             temp_c: Some(40.0),
             extra: crate::collector::GpuExtra {
                 vram_used: Some(1),
@@ -4717,6 +4782,10 @@ mod tests {
                 power_limit_mw: Some(2_000),
             },
             mem_temp_c: None,
+            sm_mhz: None,
+            mem_mhz: None,
+            fan_pct: None,
+            throttle_bits: None,
             fan_rpm: None,
             fan_pwm: None,
         };
@@ -6759,6 +6828,9 @@ mod tests {
                 temps: None,
                 gpu_processes: crate::collector::GpuProcesses::default(),
                 host_io: crate::sources::hostio::HostIo::default(),
+                thermal: crate::thermal::ThermalState::default(),
+                effort: crate::thermal::EffortState::default(),
+                energy_wh: None,
             }
         }
     }

@@ -43,6 +43,12 @@ const WRITE_FILES: &[&str] = &[
     // `Write::write_all`; it opens /dev/vcsa* read-only.
     "crates/llama-view/src/main.rs",
     "crates/llama-view/src/render.rs",
+    // llama-screen: pure-CPU 1080p telemetry dashboard. Writes only to DRM
+    // dumb buffers (drm_out.rs), the atomic raw frame file (frame_out.rs),
+    // and --render-once --out PNGs (main.rs). S20 fences the crate further.
+    "crates/llama-screen/src/drm_out.rs",
+    "crates/llama-screen/src/frame_out.rs",
+    "crates/llama-screen/src/main.rs",
 ];
 
 /// Writers that also name a `/proc` or `/sys` path, only to read it. The
@@ -95,13 +101,20 @@ const NVML_CALLS: &[&str] = &[
     "to_string",
     "utilization_rates",
     "field_values_for",
+    // Read-only clock, fan speed, and throttle-reason queries.
+    "clock_info",
+    "fan_speed",
+    "current_throttle_reasons",
 ];
 
 const NVML_PATH: &[&str] = &[
     "nvml_wrapper",
+    "bitmasks",
+    "ThrottleReasons",
     "enum_wrappers",
     "enums",
     "device",
+    "Clock",
     "TemperatureSensor",
     "UsedGpuMemory",
     "struct_wrappers",

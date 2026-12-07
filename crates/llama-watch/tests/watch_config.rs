@@ -1785,8 +1785,8 @@ fn validate_accepts_one_and_rejects_one_per_rule() {
 }
 
 #[test]
-fn show_text_defaults_on_and_can_be_turned_off() {
-    assert!(Config::default().tty.show_text);
+fn show_text_defaults_off_and_can_be_turned_on() {
+    assert!(!Config::default().tty.show_text);
     let cfg = Config::from_toml("[tty]\nshow_text = false\n").expect("show_text false");
     assert!(!cfg.tty.show_text);
     assert!(cfg.validate(8).is_ok());
@@ -1798,13 +1798,15 @@ fn show_text_defaults_on_and_can_be_turned_off() {
     }
 
     let text = std::fs::read_to_string(packaging("watch.example.toml")).expect("example");
-    assert!(text.contains("show_text = true"), "{text}");
+    assert!(text.contains("show_text = false"), "{text}");
     assert!(text.contains("--no-text"), "{text}");
 }
 
 #[test]
 fn text_off_override_clears_show_text_and_keeps_the_rest() {
-    let path = packaging("watch.example.toml");
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join("watch-text-on.toml");
+    std::fs::write(&path, "[tty]\nshow_text = true\n").expect("write");
     let cfg = Config::load_validated(&path, 8).expect("example validates");
     assert!(cfg.tty.show_text);
     let off = cfg.clone().with_text_off();

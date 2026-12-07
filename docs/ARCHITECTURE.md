@@ -1,6 +1,6 @@
 # Architecture
 
-llama-bored is five small Rust binaries and a shared library in one Cargo
+llama-bored is seven small Rust binaries and a shared library in one Cargo
 workspace. They are split so that each process can reach only what its job
 needs: the one that reads everything cannot reach a device, the ones that
 write to a device have no network and read almost nothing, and the one that
@@ -16,12 +16,13 @@ listens on the network opens no device.
 | `llama-metrics` | system unit, user `llama-metrics` | The snapshot; `metrics.toml` | HTTP responses | **Listens** on TCP 19477 for a CIDR allowlist; dials nothing |
 | `llama-view` | any user in group `llama-view` | `/dev/vcsa11` | Its own terminal | None |
 | `llama-cast` | system unit, user `llama-cast` (group `llama-view`) | `/dev/vcsa11`, the console font, `cast.toml` | An H.264 MPEG-TS stream from one `ffmpeg` per viewer | **Listens** on a TCP port and UDP 1900 (SSDP) for a CIDR allowlist; dials nothing |
+| `llama-screen` | system unit, user `llama-screen` (groups `llama-view`, `llama-watch`) | The snapshot and `dash.json`, `screen.toml`, DRM state | `/run/llama-screen/frame.rgb`, a DRM/KMS dumb buffer | **None** (`PrivateNetwork=yes`) |
 
 **Only `llama-metrics` and `llama-cast` listen (S16, S18).** No other crate
 may name a listening socket, a datagram socket or `bind`; the exporter has
 exactly one `TcpListener::bind`, and llama-cast one TCP listener and one UDP
-socket on port 1900. The three snapshot readers (`kraken-lcd`, `llama-light`,
-`llama-metrics`) get the snapshot through `SupplementaryGroups=llama-watch`
+socket on port 1900. The four snapshot readers (`kraken-lcd`, `llama-light`, `llama-metrics`,
+`llama-screen`) get the snapshot through `SupplementaryGroups=llama-watch`
 and parse it with the same validator in `llama-core`.
 
 The workspace crates:
@@ -35,6 +36,7 @@ The workspace crates:
 | `llama-metrics` | CIDR allowlist, bounded HTTP/1.1 server, text exposition, service | `rustix`, `toml`. Dependency allowlist (S10/S16) |
 | `llama-view` | vcsa reader and terminal painter | `rustix` |
 | `llama-cast` | Config and allowlist, vcsa reader and PSF renderer, SSDP responder, DLNA MediaServer (description, ContentDirectory), bounded HTTP server, `ffmpeg` encoder process | `rustix`, `toml`. Dependency allowlist (S10/S18) |
+| `llama-screen` | `screen.toml`, the bounded snapshot/dash readers, DRM dumb-buffer output and the atomic frame publisher, the tiny-skia renderer | `drm`, `tiny-skia`, `fontdue`, `png`, `rustix`, `toml`. **No** network, NVML or USB/HID (S20) |
 
 `unsafe` is forbidden workspace-wide. Release builds use fat LTO and
 `panic = "abort"`.
@@ -274,6 +276,7 @@ build.
 | **S15** llama-light colour-only | No network, process control, i2c/SMBus, NZXT id, pwm or hwmon; filesystem calls only in allowlisted files, no filesystem writes, fixed path literals; the opcode table in `aura/proto.rs` is exactly `0x35` and `0x40`, and save/config opcodes (`0x3F`, `0x3E`, ...) never appear. Each rule is shown to bite on a planted violation |
 | **S18** llama-cast | One TCP listener and one UDP socket on port 1900, no outbound connection, no Unix sockets, no `/sys`, `/proc`, hidraw, USB, NVML or llama API paths; reads only `/dev/vcsa11`, the font, the machine id and its config; no file writes; exactly one `Command::new` (the configured `ffmpeg`, fixed arguments, `env_clear()`); fixed path literals and pinned dependencies |
 | **S16** listeners | Only `llama-metrics` and `llama-cast` name a listening socket, datagram socket or bind, with exactly one `TcpListener::bind`; it has no `/sys`, `/dev`, hidraw, USB, NVML, outbound socket, process spawn, `unsafe` or file write, and its dependencies are pinned |
+| **S20** llama-screen | Recursively scans every `.rs` file under its `src/` for `std::net`, socket types, NVML, USB/HID, `/proc`, `/sys`, `unsafe` and prompt-text paths; it opens no socket and writes only its atomic frame and DRM dumb buffer; its dependency tree is pinned |
 
 S4 and S5 are unused numbers. Also in the gate: `cargo fmt`, `clippy -D
 warnings`, `cargo audit`, the installer and packaging self-tests, and a

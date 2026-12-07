@@ -1,0 +1,21 @@
+# /etc/llama-bored/screen.toml — llama-screen pure-CPU 1080p telemetry renderer.
+#
+# Renders the content-free Telemetry Engine dashboard using tiny-skia + fontdue
+# on CPU (0% GPU compute, 0 MB extra VRAM), outputs to Linux DRM/KMS dumb buffers,
+# and atomically writes /run/llama-screen/frame.rgb for llama-cast (`source = "frame"`).
+
+# Render cadence in frames per second (1..=10). 4 fps uses ~1-3% CPU on a 16-core host.
+fps = 4
+
+# Output directly to a connected Linux DRM/KMS monitor via dumb buffers (0% GPU compute).
+drm = true
+
+# Optional explicit DRM card path (omit to auto-detect the first connected HDMI/DP output).
+# drm_card = "/dev/dri/card2"
+
+# Publish atomic 1920x1080 RGB24 frames for llama-cast (`source = "frame"`).
+write_frame = true
+frame_path = "/run/llama-screen/frame.rgb"
+
+# Label shown on the Effort card badge to mirror your light.toml feed choice.
+led_feed_label = "THERMAL"

@@ -4,3 +4,4 @@ g llama-view -
 u llama-light - "Llama Light RGB writer" / /usr/sbin/nologin
 u llama-metrics - "Llama Metrics exporter" / /usr/sbin/nologin
 u llama-cast - "Llama Cast DLNA streamer" / /usr/sbin/nologin
+u llama-screen - "Llama Screen telemetry renderer" / /usr/sbin/nologin

@@ -12,7 +12,7 @@
 //! and does not call the backend or open `/proc`.
 
 use super::{SourceError, SourceId};
-use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
+use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
 use nvml_wrapper::struct_wrappers::device::{FieldValueSample, ProcessInfo};
 use nvml_wrapper::structs::device::FieldId;
@@ -120,12 +120,17 @@ pub trait GpuBackend {
         GpuDeviceReading {
             index,
             util_pct: self.util_pct(),
+            mem_util_pct: None,
             temp_c: self.temp_c(),
             memory: self.memory_info(),
             power_mw: self.power_usage(),
             power_limit_mw: self.enforced_power_limit(),
-            // Legacy backends have no memory-junction field.
+            // Legacy backends have no memory-junction or extended clock/throttle fields.
             mem_temp_c: None,
+            sm_mhz: None,
+            mem_mhz: None,
+            fan_pct: None,
+            throttle_bits: None,
             processes: if processes {
                 match self.compute_processes() {
                     Ok(items) => ProcessRead::Ready(items),
@@ -155,6 +160,8 @@ pub struct GpuDeviceIdentity {
 pub struct GpuDeviceReading {
     pub index: u32,
     pub util_pct: Result<f32, GpuError>,
+    /// Memory controller bandwidth utilisation, percent (NVML).
+    pub mem_util_pct: Option<f32>,
     pub temp_c: Result<f32, GpuError>,
     pub memory: Result<(u64, u64), GpuError>,
     pub power_mw: Result<u32, GpuError>,
@@ -165,6 +172,14 @@ pub struct GpuDeviceReading {
     /// the line omits the number. This wrapper has no hotspot field;
     /// hotspot comes from hwmon, not from an invented NVML query.
     pub mem_temp_c: Option<f32>,
+    /// Graphics/SM clock in MHz, when available.
+    pub sm_mhz: Option<u32>,
+    /// Memory clock in MHz, when available.
+    pub mem_mhz: Option<u32>,
+    /// Card fan speed, 0..=100 %, when available.
+    pub fan_pct: Option<u8>,
+    /// Active NVML clock throttle reason bits, when available.
+    pub throttle_bits: Option<u64>,
     pub processes: ProcessRead,
 }
 impl GpuDeviceReading {
@@ -172,11 +187,16 @@ impl GpuDeviceReading {
         Self {
             index,
             util_pct: Err(GpuError::new(reason)),
+            mem_util_pct: None,
             temp_c: Err(GpuError::new(reason)),
             memory: Err(GpuError::new(reason)),
             power_mw: Err(GpuError::new(reason)),
             power_limit_mw: Err(GpuError::new(reason)),
             mem_temp_c: None,
+            sm_mhz: None,
+            mem_mhz: None,
+            fan_pct: None,
+            throttle_bits: None,
             processes: ProcessRead::Failed(reason.into()),
         }
     }
@@ -671,12 +691,13 @@ impl GpuBackend for NvidiaGpu {
             Ok(device) => device,
             Err(err) => return GpuDeviceReading::unavailable(index, &err.to_string()),
         };
+        let rates = device.utilization_rates().map_err(GpuError::from);
+        let mem_util_pct = rates.as_ref().ok().map(|v| v.memory as f32);
+        let util_pct = rates.map(|v| v.gpu as f32);
         GpuDeviceReading {
             index,
-            util_pct: device
-                .utilization_rates()
-                .map(|v| v.gpu as f32)
-                .map_err(GpuError::from),
+            util_pct,
+            mem_util_pct,
             temp_c: device
                 .temperature(TemperatureSensor::Gpu)
                 .map(|v| v as f32)
@@ -692,6 +713,10 @@ impl GpuBackend for NvidiaGpu {
                 .field_values_for(&[FieldId(NVML_FI_DEV_MEMORY_TEMP)])
                 .ok()
                 .and_then(memory_celsius),
+            sm_mhz: device.clock_info(Clock::Graphics).ok(),
+            mem_mhz: device.clock_info(Clock::Memory).ok(),
+            fan_pct: device.fan_speed(0).ok().and_then(clamp_fan_pct),
+            throttle_bits: device.current_throttle_reasons().ok().map(throttle_bits_of),
             processes: if processes {
                 match merge_engine_processes(
                     device
@@ -715,6 +740,16 @@ impl GpuBackend for NvidiaGpu {
     fn disconnect(&mut self) {
         self.library = None;
     }
+}
+
+/// Clamp an NVML fan speed reading into `0..=100`.
+fn clamp_fan_pct(speed: u32) -> Option<u8> {
+    u8::try_from(speed.min(100)).ok()
+}
+
+/// Extract the raw bitmask from an NVML throttle-reasons value.
+fn throttle_bits_of(reasons: nvml_wrapper::bitmasks::device::ThrottleReasons) -> u64 {
+    reasons.bits()
 }
 
 /// Degrees from one `NVML_FI_DEV_MEMORY_TEMP` sample list.

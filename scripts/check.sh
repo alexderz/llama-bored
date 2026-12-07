@@ -33,12 +33,13 @@ fi
 scripts/install.sh --self-test
 scripts/ramp-monitor.sh --self-test
 
-# Twelve lines, in this order. scripts/stage.sh and the root installer
-# both parse this file. The last six lines are the release binaries.
+# Thirteen lines, in this order. scripts/stage.sh and the root installer
+# both parse this file. The last seven lines are the release binaries.
 # S6 still checks only the LCD writer (kraken-lcd); S15 (cargo test) and
 # scripts/s10-deps.sh fence llama-light; S16 (cargo test) and
 # scripts/s10-deps.sh fence llama-metrics; S18 (cargo test) and
-# scripts/s10-deps.sh fence llama-cast. scripts/s19-ffmpeg.sh keeps ffmpeg
+# scripts/s10-deps.sh fence llama-cast; S20 (cargo test) and
+# scripts/s10-deps.sh fence llama-screen. scripts/s19-ffmpeg.sh keeps ffmpeg
 # an external program: no vendored encoder source or binary, no Cargo
 # dependency that links one.
 mkdir -p target
@@ -49,5 +50,6 @@ mkdir -p target
   git rev-parse HEAD
   git describe --always --dirty
   sha256sum target/release/kraken-lcd target/release/llama-watch target/release/llama-view \
-    target/release/llama-light target/release/llama-metrics target/release/llama-cast
+    target/release/llama-light target/release/llama-metrics target/release/llama-cast \
+    target/release/llama-screen
 } > target/check-provenance.txt

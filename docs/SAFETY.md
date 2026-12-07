@@ -28,7 +28,7 @@ wrong, and which risks remain.
   `pwmN` and `pwmN_enable` of one motherboard hwmon, chosen by name, and fence
   S14 checks that its code has no way to write them.
 - **No liquidctl at runtime**, and nothing calls `initialize`.
-- **Checked on every build** by safety fences S1–S3 and S6–S18 (see
+- **Checked on every build** by safety fences S1–S3 and S6–S20 (see
   [ARCHITECTURE.md](ARCHITECTURE.md#safety-fences)).
 
 Cooling never depends on kraken-lcd. The cooler's firmware and the kernel
@@ -219,13 +219,39 @@ sudo systemctl restart kraken-lcd
   body caps, deadlines, a client cap (one `ffmpeg` per viewer), and only the
   DLNA actions a player needs.
 - **By design, anyone in `allow` can watch tty11,** including the IN/OUT
-  text when `[tty] show_text` is on (the watch default). The shipped
-  `allow` is loopback. Add the TV's `/32`, or set `show_text = false`.
-  With text left on, or when watch.toml cannot be confirmed, `check` and
-  `run` refuse unless `stream_text = true`.
+  text when `[tty] show_text` is true. New watch.toml files default it to
+  false; an omitted key is treated as on (a mixed-version install may still
+  default it on). The shipped `allow` is loopback. Add the TV's `/32`, or
+  set `show_text = false`. With text left on or omitted, or when watch.toml
+  cannot be confirmed, `check` and `run` refuse unless `stream_text = true`.
+  Frame mode (`source = "frame"`) reads none of this and needs no
+  `stream_text` opt-in.
   One source address holds `max_clients_per_ip` streams (default 1). A
   viewer that stops reading is dropped after `stream_idle_timeout_s`
   (default 15 seconds) and its encoder is killed.
+
+## The telemetry renderer (llama-screen)
+
+- **Off by default.** The installer installs it but never enables it.
+- **Content-free input.** It reads only the validated
+  `/run/llama-watch/snapshot.json` and `dash.json` (neither carries prompt
+  or response text), its own `screen.toml`, and connected DRM state. It has
+  no path to llama text: it opens no network socket, no USB/HID node, no
+  NVML handle and no `/sys` entry; fence S20 pins this in the source and in
+  the Cargo tree.
+- **Write surface.** At most one file: the atomic
+  `/run/llama-screen/frame.rgb` (`0640 llama-screen:llama-view`, written
+  with `O_EXCL | O_NOFOLLOW` and a same-directory `renameat`). The unit
+  grants `DevicePolicy=closed` with only `DeviceAllow=char-drm rw` for the
+  dumb buffer, `ReadOnlyPaths=/run/llama-watch`, `InaccessiblePaths=/sys`,
+  `PrivateNetwork=yes` and `IPAddressDeny=any`. `llama-cast` reads the frame
+  through the shared `llama-view` group.
+- **Failure behaviour.** A missing or corrupt snapshot still paints a full
+  background (no crash). `llama-cast check` prints a note when `frame.rgb`
+  is absent; in `run` mode `RawFrameSource` holds the last valid frame if
+  the file momentarily disappears or fails on a cold start (per stream).
+  The renderer exits 2 on an unusable config and the unit does not restart
+  it.
 
 ## Other failure behaviour
 
@@ -278,7 +304,8 @@ anomalies. Nothing on the device needs cleaning up after uninstall.
 | RR-L1 | An RGB write path next to fan headers could be misused to change fan behaviour or persist settings | Colour-only crate (S15), two-opcode encoder with no save/commit, no i2c/hwmon/pwm, `ReadOnlyPaths=/sys`, one pinned node, restore without commit | **Closed** |
 | RR-L2 | Direct mode overrides the board's stored effect while llama-light runs | By design; nothing is saved, and the stored effect returns at the next power cycle | **Accepted** |
 | RR-M1 | llama-metrics is reachable from the LAN | Off by default; in-process allowlist plus `IPAddressAllow=`; pinned port; strict HTTP limits; no device, `/sys` or outbound access (S16). Opening the firewall is the operator's step | **Operator's choice** |
-| RR-C1 | llama-cast shows tty11 (possibly prompt and output text) to the LAN | Off by default. The shipped `allow` is loopback; add the TV's `/32`. While `[tty] show_text` is true (the watch default, or an explicit true), or when watch.toml is missing, unreadable, or unparseable, `check` and `run` refuse unless `stream_text = true`. watch.toml is opened with `O_NOFOLLOW`. One source address holds one stream by default, and a client that stops reading is dropped. In-process allowlist plus `IPAddressAllow=`; pinned ports; strict HTTP; no outbound, `/sys` or device access beyond read-only `/dev/vcsa11`; one fixed `ffmpeg` spawn (S18) | **Accepted** |
+| RR-C1 | llama-cast shows tty11 (possibly prompt and output text) to the LAN | Off by default. The shipped `allow` is loopback; add the TV's `/32`. While `[tty] show_text` is true, or omitted (a mixed-version install may still default it on), or when watch.toml is missing, unreadable, or unparseable, `check` and `run` refuse unless `stream_text = true`. watch.toml is opened with `O_NOFOLLOW`. One source address holds one stream by default, and a client that stops reading is dropped. In-process allowlist plus `IPAddressAllow=`; pinned ports; strict HTTP; no outbound, `/sys` or device access beyond read-only `/dev/vcsa11`; one fixed `ffmpeg` spawn (S18) | **Accepted** |
+| RR-S1 | llama-screen reads the dashboard files and paints a monitor or a cast frame | Reads only the content-free snapshot/dash plus its config and DRM state; no network, USB/HID, NVML, `/sys` or path to llama text (S20). Writes at most an atomic `0640` frame under `/run/llama-screen`; the unit allows only `char-drm`, `ReadOnlyPaths=/run/llama-watch` and no address family beyond `AF_UNIX`. Off by default | **Accepted** |
 | RR-M2 | Scrapers learn model names, tuning tokens and activity patterns | Numbers and allowlisted names only, never prompt or output text (the snapshot has none). The shipped `allow` is loopback; add the Prometheus host's `/32` and keep `IPAddressAllow=` in step (`llama-metrics check` warns when they differ, after canonicalising a bare address, a CIDR, and the loopback name; a drop-in that names a regular file is included) | **Accepted** |
 
 ## If you are changing the code
@@ -288,7 +315,7 @@ anomalies. Nothing on the device needs cleaning up after uninstall.
   purpose.
 - The writer crates must never gain a network or NVML dependency (S10, S11,
   S15). Adding an Aura opcode is a safety review, like a Kraken command.
-- Only llama-metrics and llama-cast may listen (S16, S18).
+- Only llama-metrics and llama-cast may listen (S16, S18); llama-screen opens no socket at all (S20).
 - The snapshot schema is frozen at v1. Any change bumps `schema`.
 - Record `pwm*_enable`, pump rpm and coolant before and after any
   device-facing test. `scripts/cooling-snapshot.sh` prints one line, and

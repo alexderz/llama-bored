@@ -103,11 +103,10 @@ bar_segments = false                # true: a 1 px gap between gauge bar cells (
 # Takes effect on the next start: systemctl restart llama-watch.
 font = "12x24"
 #size = "160x49"
-# false hides the IN/OUT prompt and output panels (their rows go to the chart
-# and RECENT) and the watcher stops keeping llama text at all. The header
-# then shows "text off". `llama-watch run --config PATH --no-text` forces
-# false whatever this says.
-show_text = true
+# false (the default) hides the IN/OUT prompt and output panels (their rows go
+# to the chart and RECENT) and the watcher stops keeping llama text at all.
+# `llama-watch run --config PATH --no-text` forces false whatever this says.
+show_text = false
 # "clean" strips chat-template control tokens (<|im_start|>, [INST], <think>,
 # ...) from the IN panel and marks each turn with a "-- user --" style label.
 # "raw" shows the prompt tail as llama-server holds it. Both are sanitised.

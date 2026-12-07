@@ -838,11 +838,16 @@ impl GpuBackend for MultiGpu {
         GpuDeviceReading {
             index,
             util_pct: Ok(if physical == 0 { 30.0 } else { 90.0 }),
+            mem_util_pct: None,
             temp_c: Ok(if physical == 0 { 50.0 } else { 80.0 }),
             memory: Ok((u64::from(physical + 1) * 100, 1000)),
             power_mw: Ok(if physical == 0 { 50_000 } else { 80_000 }),
             power_limit_mw: Ok(100_000),
             mem_temp_c: None,
+            sm_mhz: None,
+            mem_mhz: None,
+            fan_pct: None,
+            throttle_bits: None,
             processes: if processes {
                 ProcessRead::Ready(vec![ComputeProcess {
                     pid: 42,

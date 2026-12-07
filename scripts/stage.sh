@@ -300,6 +300,7 @@ assert_packaging_contract() {
   assert_light_contract "$root"
   assert_metrics_contract "$root"
   assert_cast_contract "$root"
+  assert_screen_contract "$root"
 }
 
 # llama-light, the RGB writer. Colour only, its own uid, only the Aura
@@ -745,6 +746,145 @@ assert_cast_contract() {
   assert_cast_unit_golden "$unit"
 }
 
+# llama-screen, the pure-CPU 1080p renderer. Its own uid, the llama-view
+# group (frame.rgb is 0640), the llama-watch/video groups for the snapshot
+# and DRM, one device class (char-drm), no network. Directives only.
+screen_directive_golden() {
+  cat <<'EOF'
+[Unit]
+Description=Llama Screen - pure-CPU 1080p telemetry dashboard (DRM dumb buffer + cast frame)
+After=llama-watch.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+[Service]
+Type=notify
+NotifyAccess=main
+User=llama-screen
+Group=llama-view
+SupplementaryGroups=llama-watch video
+RuntimeDirectory=llama-screen
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/libexec/llama-bored/llama-screen run --config /etc/llama-bored/screen.toml
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=3
+WatchdogSec=15
+TimeoutStopSec=5
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/run/llama-watch
+InaccessiblePaths=/sys
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+assert_screen_unit_golden() {
+  local unit=$1 got want tmp extra
+  got="$(unit_directives "$unit")"
+  want="$(screen_directive_golden)"
+  assert_text_eq "$got" "$want" "llama-screen unit directive set drifted"
+  local -a plants=(
+    'DeviceAllow=char-hidraw rw'
+    'DeviceAllow=char-drm r'
+    'DeviceAllow=/dev/dri/card0 rw'
+    'SupplementaryGroups=kraken-lcd'
+    'SupplementaryGroups=tty'
+    'User=llama-watch'
+    'Group=llama-screen'
+    'ReadOnlyPaths=/sys'
+    'ReadWritePaths=/run/llama-screen'
+    'IPAddressAllow=any'
+    'SocketBindAllow=any'
+    'MemoryDenyWriteExecute=no'
+    'UMask=0077'
+  )
+  for extra in "${plants[@]}"; do
+    tmp="$(mktemp)"
+    cat -- "$unit" >"$tmp"
+    printf '\n%s\n' "$extra" >>"$tmp"
+    got="$(unit_directives "$tmp")"
+    rm -f -- "$tmp"
+    if [[ "$got" == "$want" ]]; then
+      echo "stage self-test: llama-screen unit accepted an added directive: $extra" >&2
+      exit 1
+    fi
+  done
+}
+
+# The screen unit's sandbox and the example config's frame path must agree:
+# the unit writes under RuntimeDirectory=llama-screen, and cast.toml reads
+# what screen.example.toml publishes.
+assert_screen_contract() {
+  local root=$1 unit sys example f
+  unit="$root/packaging/llama-screen.service"
+  sys="$root/packaging/llama-bored.sysusers"
+  example="$root/packaging/screen.example.toml"
+  for f in "$unit" "$sys" "$example"; do
+    if [[ ! -f "$f" ]]; then
+      echo "stage self-test: missing $f" >&2
+      exit 1
+    fi
+  done
+  if ! grep -F -q -x -- 'u llama-screen - "Llama Screen telemetry renderer" / /usr/sbin/nologin' "$sys"; then
+    echo "stage self-test: sysusers missing the llama-screen user" >&2
+    exit 1
+  fi
+  if grep -E -q '^m[[:space:]]+llama-screen' "$sys"; then
+    echo "stage self-test: llama-screen must not get extra groups from sysusers" >&2
+    exit 1
+  fi
+  if unit_directives "$unit" | grep -E -i -q '1e71|hidraw|i2c|usb|nvidia|ReadWritePaths|SocketBindAllow|IPAddressAllow='; then
+    echo "stage self-test: llama-screen unit names a bus device, a writable path, or a socket" >&2
+    exit 1
+  fi
+  if [[ "$(unit_directives "$unit" | grep -E '^DeviceAllow=')" != 'DeviceAllow=char-drm rw' ]]; then
+    echo "stage self-test: llama-screen may open a DRM node and no other device" >&2
+    exit 1
+  fi
+  if [[ "$(unit_directives "$unit" | grep -E '^ReadOnlyPaths=')" != 'ReadOnlyPaths=/run/llama-watch' ]]; then
+    echo "stage self-test: llama-screen's only read-only host path must be /run/llama-watch" >&2
+    exit 1
+  fi
+  if ! grep -F -q 'frame_path = "/run/llama-screen/frame.rgb"' "$example"; then
+    echo "stage self-test: screen.example.toml does not publish /run/llama-screen/frame.rgb" >&2
+    exit 1
+  fi
+  if ! grep -F -q 'write_frame = true' "$example"; then
+    echo "stage self-test: screen.example.toml does not enable the cast frame" >&2
+    exit 1
+  fi
+  assert_screen_unit_golden "$unit"
+}
+
 # Directives only: comments and blank lines are not part of the pin.
 unit_directives() {
   awk '
@@ -1090,7 +1230,8 @@ _stage_review() {
   # make an unlanded HEAD installable.
   refuse_unless_landed "$repo" || return 1
   provenance="$repo/target/check-provenance.txt"
-  for name in kraken-lcd llama-watch llama-view llama-light llama-metrics llama-cast; do
+  for name in kraken-lcd llama-watch llama-view llama-light llama-metrics llama-cast \
+    llama-screen; do
     binary="$repo/target/release/$name"
     if [[ ! -f "$binary" || -L "$binary" ]]; then
       echo "stage.sh: release binary missing at $binary" >&2
@@ -1113,17 +1254,18 @@ _stage_review() {
     "$repo/target/release/llama-view" \
     "$repo/target/release/llama-light" \
     "$repo/target/release/llama-metrics" \
-    "$repo/target/release/llama-cast" || return 1
+    "$repo/target/release/llama-cast" \
+    "$repo/target/release/llama-screen" || return 1
   anchor_summary "$repo" "$installed_sha_file" || return 1
 }
 
 check_provenance() {
   local repo=$1 file=$2
-  local -a prov=() sums=() binaries=(kraken-lcd llama-watch llama-view llama-light llama-metrics llama-cast)
+  local -a prov=() sums=() binaries=(kraken-lcd llama-watch llama-view llama-light llama-metrics llama-cast llama-screen)
   local rustc_v cargo_v current head describe live_hash recorded_hash path i
   mapfile -t prov <"$file" || return 1
-  if [[ ${#prov[@]} -ne 12 ]]; then
-    echo "stage.sh: $file must have 12 lines from scripts/check.sh" >&2
+  if [[ ${#prov[@]} -ne 13 ]]; then
+    echo "stage.sh: $file must have 13 lines from scripts/check.sh" >&2
     return 1
   fi
   if ! capture rustc_v rustc -V; then
@@ -1174,9 +1316,9 @@ check_provenance() {
     return 1
   fi
   # Line 7 is kraken-lcd, line 8 is llama-watch, line 9 is llama-view,
-  # line 10 is llama-light, line 11 is llama-metrics, line 12 is llama-cast.
-  # S6 still checks the LCD writer.
-  for i in 0 1 2 3 4 5; do
+  # line 10 is llama-light, line 11 is llama-metrics, line 12 is llama-cast,
+  # line 13 is llama-screen. S6 still checks the LCD writer.
+  for i in 0 1 2 3 4 5 6; do
     path="$repo/target/release/${binaries[$i]}"
     if ! capture live_hash sha256sum -- "$path"; then
       echo "stage.sh: sha256sum of $path failed" >&2
@@ -1481,7 +1623,7 @@ review_since() {
 anchor_summary() {
   local repo=$1 installed_sha_file=$2
   local line since label head subject dash_hash watch_hash view_hash light_hash metrics_hash
-  local cast_hash
+  local cast_hash screen_hash
   line="$(resolve_since "$repo" "$installed_sha_file")" || return 1
   since="${line%%$'\t'*}"
   label="${line#*$'\t'}"
@@ -1517,6 +1659,10 @@ anchor_summary() {
     echo "stage.sh: sha256sum of llama-cast failed" >&2
     return 1
   fi
+  if ! capture screen_hash sha256sum -- "$repo/target/release/llama-screen"; then
+    echo "stage.sh: sha256sum of llama-screen failed" >&2
+    return 1
+  fi
   echo "----- anchor -----"
   echo "HEAD: $head"
   echo "subject: $subject"
@@ -1526,6 +1672,7 @@ anchor_summary() {
   echo "${light_hash%% *}  llama-light"
   echo "${metrics_hash%% *}  llama-metrics"
   echo "${cast_hash%% *}  llama-cast"
+  echo "${screen_hash%% *}  llama-screen"
   echo "----- diff stat since $label -----"
   git_safe -C "$repo" --no-pager diff --stat --no-textconv --no-ext-diff \
     "$since" HEAD || return 1
@@ -1554,10 +1701,11 @@ write_provenance() {
     git -C "$repo" rev-parse HEAD || return 1
     git -C "$repo" describe --always --dirty || return 1
     # Writer (line 7), watcher (line 8), view (line 9), light (line 10),
-    # metrics (line 11), cast (line 12).
+    # metrics (line 11), cast (line 12), screen (line 13).
     (cd "$repo" && sha256sum target/release/kraken-lcd target/release/llama-watch \
       target/release/llama-view target/release/llama-light \
-      target/release/llama-metrics target/release/llama-cast) || return 1
+      target/release/llama-metrics target/release/llama-cast \
+      target/release/llama-screen) || return 1
   } >"$repo/target/check-provenance.txt"
 }
 
@@ -1598,6 +1746,7 @@ self_test() {
   printf 'fake-light\n' >"$repo/target/release/llama-light"
   printf 'fake-metrics\n' >"$repo/target/release/llama-metrics"
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
   printf 'base\n' >"$repo/README"
   git -C "$repo" init -b work >/dev/null
   git_commit "$repo" "base" .gitignore Cargo.lock rust-toolchain.toml README
@@ -1621,27 +1770,27 @@ self_test() {
   mkdir -p -- "$tmp/hooks"
   STAGE_HOOKS="$tmp/hooks"
   prov_err="$tmp/prov-err"
-  # Thirteen lines first. A file that is otherwise valid is accepted when
-  # the count check is missing; eleven lines then die on an unset array
+  # Fourteen lines first. A file that is otherwise valid is accepted when
+  # the count check is missing; twelve lines then die on an unset array
   # slot before this message can be checked.
   printf '%s\n' "$prov_good" >"$prov_file"
   printf 'extra\n' >>"$prov_file"
   if check_provenance "$repo" "$prov_file" >"$prov_err" 2>&1; then
-    echo "stage self-test: 13-line provenance was accepted" >&2
+    echo "stage self-test: 14-line provenance was accepted" >&2
     exit 1
   fi
-  if ! grep -F -q "must have 12 lines" "$prov_err"; then
-    echo "stage self-test: 13-line provenance did not fail the line count" >&2
+  if ! grep -F -q "must have 13 lines" "$prov_err"; then
+    echo "stage self-test: 14-line provenance did not fail the line count" >&2
     cat -- "$prov_err" >&2
     exit 1
   fi
-  head -n 11 <<<"$prov_good" >"$prov_file"
+  head -n 12 <<<"$prov_good" >"$prov_file"
   if check_provenance "$repo" "$prov_file" >"$prov_err" 2>&1; then
-    echo "stage self-test: 11-line provenance was accepted" >&2
+    echo "stage self-test: 12-line provenance was accepted" >&2
     exit 1
   fi
-  if ! grep -F -q "must have 12 lines" "$prov_err"; then
-    echo "stage self-test: 11-line provenance did not fail the line count" >&2
+  if ! grep -F -q "must have 13 lines" "$prov_err"; then
+    echo "stage self-test: 12-line provenance did not fail the line count" >&2
     cat -- "$prov_err" >&2
     exit 1
   fi
@@ -1738,8 +1887,9 @@ EOF
     && "$out" == *"  $repo/target/release/llama-view"* \
     && "$out" == *"  $repo/target/release/llama-light"* \
     && "$out" == *"  $repo/target/release/llama-metrics"* \
-    && "$out" == *"  $repo/target/release/llama-cast"* ]] || {
-    echo "stage self-test: review did not hash all six binaries" >&2
+    && "$out" == *"  $repo/target/release/llama-cast"* \
+    && "$out" == *"  $repo/target/release/llama-screen"* ]] || {
+    echo "stage self-test: review did not hash all seven binaries" >&2
     exit 1
   }
   first="$(git -C "$repo" rev-list --max-parents=0 HEAD)"
@@ -1756,6 +1906,7 @@ EOF
   light_hash="$(sha256sum -- "$repo/target/release/llama-light" | awk '{ print $1 }')"
   metrics_hash="$(sha256sum -- "$repo/target/release/llama-metrics" | awk '{ print $1 }')"
   cast_hash="$(sha256sum -- "$repo/target/release/llama-cast" | awk '{ print $1 }')"
+  screen_hash="$(sha256sum -- "$repo/target/release/llama-screen" | awk '{ print $1 }')"
   [[ "$out" == *"----- anchor -----"* \
     && "$out" == *"HEAD: $head_now"* \
     && "$out" == *"subject: readme"* \
@@ -1765,6 +1916,7 @@ EOF
     && "$out" == *"$light_hash  llama-light"* \
     && "$out" == *"$metrics_hash  llama-metrics"* \
     && "$out" == *"$cast_hash  llama-cast"* \
+    && "$out" == *"$screen_hash  llama-screen"* \
     && "$out" == *"----- diff stat since $first -----"* ]] || {
     echo "stage self-test: anchor summary missing HEAD, subject, hashes, or diff stat" >&2
     printf '%s\n' "$out" >&2
@@ -1841,6 +1993,20 @@ EOF
     exit 1
   fi
   printf 'fake-cast\n' >"$repo/target/release/llama-cast"
+
+  printf 'tampered\n' >>"$repo/target/release/llama-screen"
+  if stage_review "$repo" "$tmp/INSTALLED_SHA" >/dev/null; then
+    echo "stage self-test: tampered llama-screen matched provenance" >&2
+    exit 1
+  fi
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
+
+  rm -f -- "$repo/target/release/llama-screen"
+  if stage_review "$repo" "$tmp/INSTALLED_SHA" >/dev/null; then
+    echo "stage self-test: missing llama-screen was accepted" >&2
+    exit 1
+  fi
+  printf 'fake-screen\n' >"$repo/target/release/llama-screen"
 
   rm -f -- "$repo/target/release/llama-view"
   if stage_review "$repo" "$tmp/INSTALLED_SHA" >/dev/null; then
