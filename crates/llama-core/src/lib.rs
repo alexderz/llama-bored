@@ -12,4 +12,5 @@ pub mod names;
 pub mod palette;
 pub mod rate;
 pub mod sample;
+pub mod temps;
 pub mod wire;

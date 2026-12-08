@@ -76,7 +76,7 @@ fn snapshot() -> WireSnapshot {
             ..Host::default()
         },
         gpus: vec![
-            gpu(0, "GPU0 V100", "V100", 0.0, 16 << 30),
+            gpu(0, "V100", "V100", 0.0, 16 << 30),
             gpu(1, "3090", "3090", 95.0, 22 << 30),
         ],
         ai: Ai {
@@ -125,19 +125,69 @@ fn snapshot() -> WireSnapshot {
                 tenths: 450,
             },
             TempWire {
+                chip: "k10temp".to_string(),
+                sensor: "Tccd1".to_string(),
+                tenths: 410,
+            },
+            TempWire {
+                chip: "k10temp".to_string(),
+                sensor: "Tccd2".to_string(),
+                tenths: 420,
+            },
+            TempWire {
+                chip: "z53".to_string(),
+                sensor: "Coolant temp".to_string(),
+                tenths: 312,
+            },
+            TempWire {
                 chip: "nvme-1".to_string(),
                 sensor: "Composite".to_string(),
                 tenths: 470,
             },
             TempWire {
-                chip: "nvme-2".to_string(),
-                sensor: "Composite".to_string(),
-                tenths: 510,
+                chip: "nvme-1".to_string(),
+                sensor: "Sensor 1".to_string(),
+                tenths: 480,
+            },
+            TempWire {
+                chip: "nvme-1".to_string(),
+                sensor: "Sensor 2".to_string(),
+                tenths: 490,
+            },
+            TempWire {
+                chip: "nct6798".to_string(),
+                sensor: "SYSTIN".to_string(),
+                tenths: 430,
+            },
+            TempWire {
+                chip: "nct6798".to_string(),
+                sensor: "CPUTIN".to_string(),
+                tenths: 370,
+            },
+            TempWire {
+                chip: "nct6798".to_string(),
+                sensor: "AUXTIN0".to_string(),
+                tenths: 260,
             },
             TempWire {
                 chip: "nct6798".to_string(),
                 sensor: "AUXTIN1".to_string(),
                 tenths: 380,
+            },
+            TempWire {
+                chip: "nct6798".to_string(),
+                sensor: "AUXTIN2".to_string(),
+                tenths: 140,
+            },
+            TempWire {
+                chip: "nct6798".to_string(),
+                sensor: "AUXTIN3".to_string(),
+                tenths: 260,
+            },
+            TempWire {
+                chip: "nct6798".to_string(),
+                sensor: "AUXTIN4".to_string(),
+                tenths: 430,
             },
             TempWire {
                 chip: "r8169".to_string(),
@@ -170,6 +220,7 @@ fn gpu(index: u32, label: &str, name: &str, pct: f32, used: u64) -> GpuWire {
         gpu_pct: Some(pct),
         mem_util_pct: Some(pct / 2.0),
         gpu_c: Some(52.0),
+        mem_temp_c: (index == 0).then_some(40.0),
         gpu_w: Some(if index == 0 { 23.0 } else { 130.0 }),
         gpu_limit_w: Some(if index == 0 { 250.0 } else { 150.0 }),
         vram_used_bytes: Some(used),
@@ -233,7 +284,7 @@ fn dash_state() -> DashState {
             running: 1,
             queued: 0,
             kv_pct: Some(42.0),
-            rate_text: "120 t/s 2.5 t/J 98% hit".to_string(),
+            rate_text: "120 t/s 98% hit".to_string(),
             slots: vec![DashSlot {
                 id: "s0".to_string(),
                 phase: "DECODE".to_string(),
@@ -437,7 +488,7 @@ fn help_names_the_dash_default_and_both_paths() {
         "--dash",
         "SPEED",
         "EFFORT",
-        "YIELD",
+        "TEMPS",
         "TIMELINE",
         "RECENT",
     ] {
@@ -619,8 +670,8 @@ fn assert_labels_own_their_cell(
     band: std::ops::RangeInclusive<usize>,
     pane: &str,
 ) {
-    const LABELS: [&str; 8] = [
-        "WRITE", "READ", "STREAMS", "TTFT", "THERMAL", "LOAD", "TOK/J", "CACHE",
+    const LABELS: [&str; 7] = [
+        "WRITE", "READ", "STREAMS", "TTFT", "THERMAL", "LOAD", "CACHE",
     ];
     for y in band {
         let line: String = rows[y].iter().collect();
@@ -659,7 +710,7 @@ fn pillar_values_never_touch_a_label_or_a_border() {
             // The pillars are the two content rows of the hero band.
             assert_labels_own_their_cell(&rows, 1..=4, &pane);
             let hero: String = rows[1..=4].concat().iter().collect();
-            for label in ["WRITE", "READ", "THERMAL", "LOAD", "TOK/J", "CACHE"] {
+            for label in ["WRITE", "READ", "THERMAL", "LOAD", "CACHE"] {
                 assert!(
                     hero.contains(label),
                     "{pane}: {label} missing from {hero:?}"
@@ -674,19 +725,26 @@ fn pillar_values_never_touch_a_label_or_a_border() {
 }
 
 #[test]
-fn effort_shows_board_sensors_not_gpu_temperatures() {
+fn temps_lists_every_sensor_and_effort_keeps_its_callout() {
     let snap = snapshot();
     let dash = dash_state();
     let text = layout(160, 44, Some(&snap), Some(&dash));
-    for needle in ["NV0 47°", "NV1 51°", "VRM 38°", "NIC 48°"] {
+    assert!(text.contains("TEMPS"), "TEMPS card missing");
+    for needle in [
+        "Tctl", "CCD1", "CCD2", "COOL", "NV0", "NV0s1", "NV0s2", "SYS", "CPUTIN", "VRM", "AUX0",
+        "AUX2", "AUX3", "AUX4", "NIC", "V100", "V100M", "3090",
+    ] {
         assert!(text.contains(needle), "{needle} missing");
     }
-    // GPU temperatures stay in HARDWARE, never relabelled NV0/NV1.
     assert!(
-        !text.contains("NV0 52°"),
-        "a GPU temperature became NV0: {text:?}"
+        text.contains("18 · max"),
+        "sensor count / peak note missing: {text:?}"
     );
     assert!(text.contains("LED: THERMAL"), "EFFORT legend missing");
+    assert!(text.contains("POWER"), "EFFORT power line missing");
+    assert!(!text.contains("TOK/J"), "TOK/J must be gone");
+    assert!(!text.contains("t/J"), "t/J must be gone");
+    assert!(!text.contains("YIELD"), "YIELD must be gone");
 }
 
 #[test]
@@ -715,7 +773,8 @@ fn the_heat_readout_keeps_a_space_after_its_label() {
 
 #[test]
 fn a_gpu_label_that_already_names_itself_is_not_prefixed_twice() {
-    let snap = snapshot();
+    let mut snap = snapshot();
+    snap.gpus[0].label = "GPU0 V100".to_string();
     let dash = dash_state();
     let text = layout(160, 44, Some(&snap), Some(&dash));
     assert!(text.contains("GPU0 V100"), "a prefixed label is kept as-is");
@@ -730,7 +789,7 @@ fn every_zone_renders_at_200x55() {
     let dash = dash_state();
     let text = layout(200, 55, Some(&snap), Some(&dash));
     for header in [
-        "SPEED", "EFFORT", "YIELD", "MODELS", "HARDWARE", "TIMELINE", "RECENT",
+        "SPEED", "EFFORT", "TEMPS", "MODELS", "HARDWARE", "TIMELINE", "RECENT",
     ] {
         assert!(text.contains(header), "{header} missing");
     }
@@ -751,7 +810,7 @@ fn every_zone_renders_at_140x42_and_100x30() {
         let dash = dash_state();
         let text = layout(cols, rows, Some(&snap), Some(&dash));
         for header in [
-            "SPEED", "EFFORT", "YIELD", "MODELS", "HARDWARE", "TIMELINE", "RECENT",
+            "SPEED", "EFFORT", "TEMPS", "MODELS", "HARDWARE", "TIMELINE", "RECENT",
         ] {
             assert!(text.contains(header), "{cols}x{rows}: {header} missing");
         }
@@ -763,7 +822,7 @@ fn narrow_and_stacked_panes_drop_zones_cleanly() {
     let snap = snapshot();
     let dash = dash_state();
     let text = layout(80, 24, Some(&snap), Some(&dash));
-    for header in ["SPEED", "EFFORT", "YIELD", "MODELS", "HARDWARE", "RECENT"] {
+    for header in ["SPEED", "EFFORT", "TEMPS", "MODELS", "HARDWARE", "RECENT"] {
         assert!(text.contains(header), "{header} missing");
     }
     assert!(!text.contains("TIMELINE"), "no timeline below 28 rows");
@@ -772,6 +831,48 @@ fn narrow_and_stacked_panes_drop_zones_cleanly() {
     let hardware_at = text.find("HARDWARE").expect("hardware");
     assert!(model_at < hardware_at);
     assert!(text.contains("●") || text.contains("•"), "model dot");
+}
+
+#[test]
+fn temps_lists_all_eighteen_sensors_at_every_review_size() {
+    let snap = snapshot();
+    let dash = dash_state();
+    let labels = [
+        "Tctl", "CCD1", "CCD2", "COOL", "NV0", "NV0s1", "NV0s2", "SYS", "CPUTIN", "VRM", "AUX0",
+        "AUX2", "AUX3", "AUX4", "NIC", "V100", "V100M", "3090",
+    ];
+    for (cols, rows) in [(80u16, 24u16), (102, 30), (120, 36), (140, 40), (160, 44)] {
+        let text = layout(cols, rows, Some(&snap), Some(&dash));
+        let grid = rows_of(&text, cols);
+        assert_card_borders(&grid, usize::from(cols), &format!("{cols}x{rows}"));
+        assert!(text.contains("TEMPS"), "{cols}x{rows}: TEMPS missing");
+        assert!(
+            text.contains("18 · max"),
+            "{cols}x{rows}: sensor count / peak note missing"
+        );
+        for label in labels {
+            assert!(text.contains(label), "{cols}x{rows}: {label} missing");
+        }
+        for banned in ["TOK/J", "t/J", "YIELD", "Wh/1M", "kWh"] {
+            assert!(!text.contains(banned), "{cols}x{rows}: {banned} leaked");
+        }
+    }
+}
+
+#[test]
+fn every_pane_size_paints_without_border_overwrites_or_energy_units() {
+    let snap = snapshot();
+    let dash = dash_state();
+    for cols in 60u16..=160 {
+        for rows in 16u16..=44 {
+            let text = layout(cols, rows, Some(&snap), Some(&dash));
+            let grid = rows_of(&text, cols);
+            assert_card_borders(&grid, usize::from(cols), &format!("{cols}x{rows}"));
+            for banned in ["TOK/J", "t/J", "YIELD", "Wh/1M", "kWh"] {
+                assert!(!text.contains(banned), "{cols}x{rows}: {banned} leaked");
+            }
+        }
+    }
 }
 
 #[test]
@@ -843,7 +944,7 @@ fn the_binary_paints_a_dash_once_from_explicit_paths() {
     ]);
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for needle in ["SPEED", "EFFORT", "YIELD", "MODELS", "HARDWARE", "RECENT"] {
+    for needle in ["SPEED", "EFFORT", "TEMPS", "MODELS", "HARDWARE", "RECENT"] {
         assert!(stdout.contains(needle), "{needle} missing from the frame");
     }
     assert!(

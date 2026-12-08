@@ -168,7 +168,7 @@ Keys: q or Ctrl-C quits and restores the terminal.
 
   --source KIND   dash (default), vcsa or grid; env LLAMA_VIEW_SOURCE
                   dash: llama-watch's snapshot.json and dash.json, drawn as a
-                  native five-zone terminal dashboard (SPEED, EFFORT, YIELD,
+                  native five-zone terminal dashboard (SPEED, EFFORT, TEMPS,
                   MODELS, HARDWARE, TIMELINE, RECENT)
                   vcsa: read /dev/vcsaN, limited to tty11's font
                   grid: read the file llama-watch writes with `[grid] enabled`

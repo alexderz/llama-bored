@@ -6,6 +6,46 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.10.1 — 2026-12-07
+
+Pillar 3 is now TEMPS: every host temperature on one card, and the tok/J and
+YIELD readouts are gone from both dashboards. Schema 1 and the Prometheus
+metrics are unchanged.
+
+### Changed
+
+- `llama-core` gains `temps::collect_all_temps`, one shared collector that
+  names every GPU die and memory sensor and every hwmon temperature (`Tctl`,
+  `CCD1`, `NV0`, `NV0s1`, `VRM`, `NIC2`, ...), folds the legacy `gpu`/`gpu`
+  row into the per-GPU rows, and normalizes each reading to the same 0..=125
+  thermal strain as `host.thermal_pct`.
+- `llama-screen` and `llama-view` replace the YIELD card with TEMPS: the
+  screen shows up to 18 sensors in three columns (four above 18, five above
+  32, capped cleanly at 40 with a `+N more` tile) with a strain-coloured
+  accent bar, and the terminal shows every sensor that fits in an adaptive
+  grid with a `+N` count if truncated (and a full-width card under the two
+  hero pillars on narrow panes, so an 80x24 terminal still lists all 18).
+  SPEED keeps the write/read heroes plus streams, TTFT/ITL, cache reuse, scan
+  rate and a compact session ledger; EFFORT keeps THERMAL and LOAD, the power
+  breakdown and the roofline callout.
+- Lane `rate_text` now carries tokens/s and cache hit only; RECENT drops its
+  YIELD column; both TIMELINEs drop the YIELD legend and strip, giving the
+  write/read bars more rows.
+
+### Removed
+
+- tok/J, Wh/1M, kWh and ENERGY readouts from the dashboards. The `yield_stats`
+  fields stay on the `dash.json` wire for older readers.
+
+### Tests
+
+- Collector unit tests for CPU, coolant, NVMe, board, NIC and generic chips,
+  multi-GPU die and memory rows, Unicode prefix safety, legacy-row
+  deduplication, host fallbacks, clipping and strain normalization;
+  `llama-view` sweeps 60..=160 columns by 16..=44 rows for border and unit
+  hygiene, and checks all 18 sensors at 80x24, 102x30, 120x36, 140x40 and
+  160x44.
+
 ## 0.10.0 — 2026-12-07
 
 Native five-zone terminal dashboard in `llama-view` (`--source dash`, new default), served by `llama-watch` without extra privileges.

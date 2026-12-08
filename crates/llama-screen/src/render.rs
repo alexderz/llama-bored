@@ -1,15 +1,16 @@
 //! 1920x1080 pure-CPU telemetry dashboard layout (`tiny-skia` + `fontdue`).
 //!
-//! Five primary zones plus footer, matching the approved v0.9 Telemetry Engine design:
+//! Five primary zones plus footer, matching the approved v0.10.1 Telemetry Engine design:
 //! - Zone 1 (y 12..60):   Top Command Strip + Thermal Aura bar
-//! - Zone 2 (y 70..286):  Three Hero Pillars — SPEED · EFFORT · YIELD
+//! - Zone 2 (y 70..286):  Three Hero Pillars — SPEED · EFFORT · TEMPS
 //! - Zone 3 (y 296..608): Multi-Model Kinetic Activity Lanes (left) + Per-GPU Hardware Deck & Host (right)
-//! - Zone 4 (y 618..792): Synchronized Dual-Track Timeline (WRITE ↑, READ ↓, Thermal Strain curve, Yield strip)
-//! - Zone 5 (y 802..1030): Content-Free Recent Requests & Yield Ledger
+//! - Zone 4 (y 618..792): Synchronized Dual-Track Timeline (WRITE ↑, READ ↓, Thermal Strain curve)
+//! - Zone 5 (y 802..1030): Content-Free Recent Requests Ledger
 //! - Zone 6 (y 1038..1068): Health & LED Feed Footer
 
 use llama_core::color::{Rgb, act_color, hex};
 use llama_core::dash::{DashLane, DashState};
+use llama_core::temps::{TempEntry, collect_all_temps};
 use llama_core::wire::{GpuWire, WireSnapshot};
 use tiny_skia::{Color, Pixmap};
 
@@ -136,7 +137,7 @@ fn draw_top_bar(
     fonts.draw_text(pixmap, Face::SansExtra, 18.0, cx, base_y, host, TEXT_HI);
     cx += fonts.measure(Face::SansExtra, 18.0, host) + 14.0;
 
-    let ver = "llama-bored 0.9";
+    let ver = concat!("llama-bored ", env!("CARGO_PKG_VERSION"));
     fonts.draw_text(pixmap, Face::Mono, 13.5, cx, base_y - 1.0, ver, TEXT_DIM);
     cx += fonts.measure(Face::Mono, 13.5, ver) + 16.0;
 
@@ -300,8 +301,18 @@ fn draw_pillars(
     let gap = 10.0;
     let cw = (w - gap * 2.0) / 3.0;
     draw_speed_card(pixmap, fonts, x, y, cw, h, dash);
-    draw_effort_card(pixmap, fonts, x + cw + gap, y, cw, h, snap, led_feed_label);
-    draw_yield_card(pixmap, fonts, x + (cw + gap) * 2.0, y, cw, h, snap, dash);
+    draw_effort_card(
+        pixmap,
+        fonts,
+        x + cw + gap,
+        y,
+        cw,
+        h,
+        snap,
+        dash,
+        led_feed_label,
+    );
+    draw_temps_card(pixmap, fonts, x + (cw + gap) * 2.0, y, cw, h, snap);
 }
 
 fn draw_speed_card(
@@ -427,7 +438,9 @@ fn draw_speed_card(
         false,
     );
 
-    // Sub-meta lines
+    // Sub-meta lines: streams and latency, cache leverage and scan rate, then
+    // the compact session ledger beside the tuning summary. No energy units:
+    // SPEED is throughput only, and TEMPS carries the heat story.
     if let Some(d) = dash {
         let conc = if d.speed.running >= 2 {
             let each = w_tps.map(|t| t / d.speed.running as f32).unwrap_or(0.0);
@@ -442,7 +455,7 @@ fn draw_speed_card(
             Face::Mono,
             13.5,
             inner_x,
-            y + 154.0,
+            y + 152.0,
             w * 0.52,
             &conc,
             TEXT_MAIN,
@@ -464,23 +477,22 @@ fn draw_speed_card(
             Face::Mono,
             13.5,
             x + w - 14.0,
-            y + 154.0,
+            y + 152.0,
             &lat,
             TEXT_MUTED,
         );
 
-        if !d.speed.spec_summary.is_empty() {
-            fonts.draw_text_fit(
-                pixmap,
-                Face::Mono,
-                13.0,
-                inner_x,
-                y + 186.0,
-                w * 0.56,
-                &d.speed.spec_summary,
-                GREEN_HI,
-            );
-        }
+        let hit = d.yield_stats.cache_hit_pct;
+        let reuse = d.yield_stats.cache_reuse_x;
+        let cache = format!(
+            "CACHE {} · {}",
+            hit.map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "--".into()),
+            reuse
+                .map(|v| format!("{v:.1}×"))
+                .unwrap_or_else(|| "--".into()),
+        );
+        fonts.draw_text(pixmap, Face::Mono, 13.0, inner_x, y + 176.0, &cache, CYAN);
         if let Some(ctx_v) = d.speed.ctx_scanned_tps {
             let cs = format!("Scan {}/s", compact_num(ctx_v as u64));
             fonts.draw_text_right(
@@ -488,9 +500,68 @@ fn draw_speed_card(
                 Face::Mono,
                 13.0,
                 x + w - 14.0,
-                y + 186.0,
+                y + 176.0,
                 &cs,
                 TEXT_MUTED,
+            );
+        }
+
+        let out = compact_num(d.yield_stats.session_out_tokens);
+        let prompt = compact_num(d.yield_stats.session_prompt_tokens);
+        let reqs = d.yield_stats.session_req_ok;
+        let sess = format!("SESS {out} out · {prompt} in · {reqs} req");
+        let err = d.yield_stats.session_req_err;
+        let err_text = if err > 0 {
+            format!(" · {err} err")
+        } else {
+            String::new()
+        };
+        let budget = (w * 0.55).max(1.0);
+        if err_text.is_empty() {
+            fonts.draw_text_fit(
+                pixmap,
+                Face::Mono,
+                12.5,
+                inner_x,
+                y + 200.0,
+                budget,
+                &sess,
+                TEXT_MAIN,
+            );
+        } else {
+            let err_w = fonts.measure(Face::Mono, 12.5, &err_text);
+            let head = fonts.fit(Face::Mono, 12.5, &sess, (budget - err_w).max(0.0));
+            let head_w = fonts.measure(Face::Mono, 12.5, &head);
+            fonts.draw_text(
+                pixmap,
+                Face::Mono,
+                12.5,
+                inner_x,
+                y + 200.0,
+                &head,
+                TEXT_MAIN,
+            );
+            fonts.draw_text(
+                pixmap,
+                Face::Mono,
+                12.5,
+                inner_x + head_w,
+                y + 200.0,
+                &err_text,
+                RED,
+            );
+        }
+
+        if !d.speed.spec_summary.is_empty() {
+            let spec = fonts.fit(Face::Mono, 12.5, &d.speed.spec_summary, w * 0.32);
+            fonts.draw_text_right(
+                pixmap,
+                Face::Mono,
+                12.5,
+                x + w - 14.0,
+                y + 200.0,
+                &spec,
+                GREEN_HI,
             );
         }
     }
@@ -505,6 +576,7 @@ fn draw_effort_card(
     w: f32,
     h: f32,
     snap: Option<&WireSnapshot>,
+    dash: Option<&DashState>,
     led_feed_label: &str,
 ) {
     let badge = format!("LED: {led_feed_label}");
@@ -659,184 +731,20 @@ fn draw_effort_card(
 
     hline(pixmap, inner_x, y + 158.0, w - 28.0, DIVIDER);
 
-    // Thermal sensor chips row (up to 6 sensors cleanly spaced)
-    if let Some(s) = snap {
-        let chips = collect_temp_chips(s);
-        let mut tx = inner_x;
-        let ty = y + 184.0;
-        for (lbl, c, strain) in chips.iter().take(6) {
-            let col = if *strain >= 100.0 {
-                RED
-            } else if *strain >= 75.0 {
-                AMBER
-            } else if *strain >= 50.0 {
-                MAGENTA
-            } else {
-                SKY
-            };
-            fonts.draw_text(pixmap, Face::Mono, 12.5, tx, ty, lbl, TEXT_MUTED);
-            tx += fonts.measure(Face::Mono, 12.5, lbl) + 4.0;
-            let deg = format!("{c:.0}°");
-            fonts.draw_text(pixmap, Face::MonoBold, 13.0, tx, ty, &deg, col);
-            tx += fonts.measure(Face::MonoBold, 13.0, &deg) + 14.0;
-            if tx > x + w - 70.0 {
-                break;
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_yield_card(
-    pixmap: &mut Pixmap,
-    fonts: &mut FontBank,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    snap: Option<&WireSnapshot>,
-    dash: Option<&DashState>,
-) {
-    draw_card_shell(pixmap, fonts, x, y, w, h, "YIELD", "", TEXT_DIM);
-
-    let inner_x = x + 14.0;
-    let box_w = (w - 38.0) / 2.0;
-    let box_y = y + 40.0;
-    let box_h = 84.0;
-
-    // OUT / JOULE box
-    fill_rrect(pixmap, inner_x, box_y, box_w, box_h, 6.0, BG_SUB, 255);
-    stroke_rrect(
-        pixmap, inner_x, box_y, box_w, box_h, 6.0, 1.0, BORDER_SUB, 255,
-    );
-    let tj = dash.and_then(|d| d.yield_stats.out_tok_per_j);
-    let wh_m = dash
-        .and_then(|d| d.yield_stats.wh_per_m_out)
-        .map(|v| format!("{v:.0} Wh/1M"))
-        .unwrap_or_else(|| "-- Wh/1M".into());
-    fonts.draw_text(
-        pixmap,
-        Face::MonoBold,
-        12.0,
-        inner_x + 10.0,
-        box_y + 18.0,
-        "TOK / J",
-        TEXT_MUTED,
-    );
-    fonts.draw_text_right(
-        pixmap,
-        Face::Mono,
-        12.0,
-        inner_x + box_w - 10.0,
-        box_y + 18.0,
-        &wh_m,
-        GREEN_HI,
-    );
-    let tj_str = tj
-        .map(|v| format!("{v:.2}"))
-        .unwrap_or_else(|| "0.00".into());
-    let tj_col = match tj {
-        Some(v) if v >= 1.2 => GREEN,
-        Some(v) if v >= 0.5 => AMBER,
-        _ => TEXT_DIM,
-    };
-    fonts.draw_text(
-        pixmap,
-        Face::SansExtra,
-        34.0,
-        inner_x + 10.0,
-        box_y + 56.0,
-        &tj_str,
-        tj_col,
-    );
-    let tjw = fonts.measure(Face::SansExtra, 34.0, &tj_str);
-    fonts.draw_text(
-        pixmap,
-        Face::Mono,
-        13.0,
-        inner_x + 14.0 + tjw,
-        box_y + 56.0,
-        "t/J",
-        TEXT_MUTED,
-    );
-    draw_seg_bar(
-        pixmap,
-        inner_x + 10.0,
-        box_y + 66.0,
-        box_w - 20.0,
-        9.0,
-        (tj.unwrap_or(0.0) / 1.8 * 100.0).min(100.0),
-        100.0,
-        16,
-        Some(tj_col),
-        false,
-    );
-
-    // CACHE LEVERAGE box
-    let bx2 = inner_x + box_w + 10.0;
-    fill_rrect(pixmap, bx2, box_y, box_w, box_h, 6.0, BG_SUB, 255);
-    stroke_rrect(pixmap, bx2, box_y, box_w, box_h, 6.0, 1.0, BORDER_SUB, 255);
-    let hit = dash.and_then(|d| d.yield_stats.cache_hit_pct);
-    let reuse = dash
-        .and_then(|d| d.yield_stats.cache_reuse_x)
-        .map(|v| format!("{v:.1}×"))
-        .unwrap_or_else(|| "--".into());
-    fonts.draw_text(
-        pixmap,
-        Face::MonoBold,
-        12.0,
-        bx2 + 10.0,
-        box_y + 18.0,
-        "CACHE",
-        TEXT_MUTED,
-    );
-    fonts.draw_text_right(
-        pixmap,
-        Face::MonoBold,
-        12.0,
-        bx2 + box_w - 10.0,
-        box_y + 18.0,
-        &reuse,
-        CYAN,
-    );
-    let hit_str = hit
-        .map(|v| format!("{v:.1}%"))
-        .unwrap_or_else(|| "--".into());
-    fonts.draw_text(
-        pixmap,
-        Face::SansExtra,
-        34.0,
-        bx2 + 10.0,
-        box_y + 56.0,
-        &hit_str,
-        CYAN,
-    );
-    draw_seg_bar(
-        pixmap,
-        bx2 + 10.0,
-        box_y + 66.0,
-        box_w - 20.0,
-        9.0,
-        hit.unwrap_or(0.0),
-        100.0,
-        16,
-        Some(CYAN),
-        false,
-    );
-
-    // Roofline bottleneck callout box
-    let call_y = y + 134.0;
+    // Roofline / system-state callout, moved here from the old YIELD card.
+    // The six-chip sensor row is gone: TEMPS now shows every sensor.
+    let call_y = y + 170.0;
     fill_rrect(
         pixmap,
         inner_x,
         call_y,
         w - 28.0,
-        30.0,
+        32.0,
         4.0,
         hex(0x101524),
         255,
     );
-    fill_rect(pixmap, inner_x, call_y, 4.0, 30.0, AMBER, 255);
+    fill_rect(pixmap, inner_x, call_y, 4.0, 32.0, AMBER, 255);
     let roof = dash
         .map(|d| d.yield_stats.roofline.as_str())
         .filter(|s| !s.is_empty())
@@ -846,53 +754,162 @@ fn draw_yield_card(
         Face::Mono,
         13.0,
         inner_x + 12.0,
-        call_y + 20.0,
+        call_y + 21.0,
         w - 48.0,
         roof,
         TEXT_MAIN,
     );
+}
 
-    // Session energy ledger
-    let sess_y = y + 190.0;
-    fonts.draw_text(
-        pixmap,
-        Face::MonoBold,
-        13.0,
-        inner_x,
-        sess_y,
-        "SESSION",
-        TEXT_MUTED,
-    );
-    if let Some(d) = dash {
-        let kwh = d.yield_stats.session_energy_wh / 1000.0;
-        let out_m = d.yield_stats.session_out_tokens as f64 / 1_000_000.0;
-        let per_kwh = if kwh > 0.001 {
-            format!(" · {:.2}M/kWh", out_m / kwh)
-        } else {
-            String::new()
-        };
-        let sess = format!("{out_m:.2}M · {kwh:.2} kWh{per_kwh}");
-        fonts.draw_text_right(
+#[allow(clippy::too_many_arguments)]
+fn draw_temps_card(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontBank,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    snap: Option<&WireSnapshot>,
+) {
+    let entries: Vec<TempEntry> = snap.map(collect_all_temps).unwrap_or_default();
+    let peak = entries
+        .iter()
+        .map(|entry| entry.celsius)
+        .filter(|celsius| celsius.is_finite())
+        .fold(f32::MIN, f32::max);
+    let peak_strain = entries
+        .iter()
+        .filter(|entry| entry.celsius == peak)
+        .map(|entry| entry.strain_pct)
+        .fold(0.0f32, f32::max);
+    let note = if entries.is_empty() {
+        "0 sensors".to_string()
+    } else {
+        format!("{} · max {peak:.0}°C", entries.len())
+    };
+    let note_color = if entries.is_empty() {
+        TEXT_DIM
+    } else {
+        strain_color(peak_strain)
+    };
+    draw_card_shell(pixmap, fonts, x, y, w, h, "TEMPS", &note, note_color);
+
+    let inner_x = x + 14.0;
+    let top = y + 40.0;
+    let avail_w = w - 28.0;
+    let avail_h = h - 52.0;
+
+    if entries.is_empty() {
+        fonts.draw_text(
             pixmap,
             Face::Mono,
-            13.0,
-            x + w - 14.0,
-            sess_y,
-            &sess,
-            TEXT_MAIN,
+            15.0,
+            inner_x,
+            top + 24.0,
+            "NO SENSORS",
+            TEXT_MUTED,
         );
-    } else if let Some(s) = snap {
-        let out_m = s.tokens.decoded_total.unwrap_or(0) as f64 / 1_000_000.0;
-        let sess = format!("{out_m:.2}M");
+        return;
+    }
+
+    const MAX_CELLS: usize = 40;
+    let count = entries.len();
+    let truncated = count.saturating_sub(MAX_CELLS);
+    let shown = if truncated > 0 { MAX_CELLS - 1 } else { count };
+    let display_count = count.min(MAX_CELLS);
+    let cols = if display_count <= 18 {
+        3
+    } else if display_count <= 32 {
+        4
+    } else {
+        5
+    };
+    let rows = display_count.div_ceil(cols);
+    let gap_x = 6.0;
+    let gap_y = 6.0;
+    let cell_w = (avail_w - gap_x * (cols as f32 - 1.0)) / cols as f32;
+    let cell_h = (avail_h - gap_y * (rows as f32 - 1.0)) / rows as f32;
+
+    for (index, entry) in entries.iter().take(shown).enumerate() {
+        let col = index % cols;
+        let row = index / cols;
+        let cx = inner_x + col as f32 * (cell_w + gap_x);
+        let cy = top + row as f32 * (cell_h + gap_y);
+        let color = strain_color(entry.strain_pct);
+        fill_rrect(pixmap, cx, cy, cell_w, cell_h, 4.0, BG_SUB, 255);
+        stroke_rrect(pixmap, cx, cy, cell_w, cell_h, 4.0, 1.0, BORDER_SUB, 255);
+        // Thin left thermal-strain accent bar.
+        fill_rect(
+            pixmap,
+            cx,
+            cy + 1.0,
+            3.0,
+            (cell_h - 2.0).max(1.0),
+            color,
+            255,
+        );
+
+        let value = temp_text(entry);
         fonts.draw_text_right(
             pixmap,
-            Face::Mono,
-            13.0,
-            x + w - 14.0,
-            sess_y,
-            &sess,
-            TEXT_MAIN,
+            Face::MonoBold,
+            15.0,
+            cx + cell_w - 9.0,
+            cy + cell_h * 0.5 + 5.0,
+            &value,
+            color,
         );
+        let value_w = fonts.measure(Face::MonoBold, 15.0, &value);
+        let label_room = (cell_w - 18.0 - value_w).max(8.0);
+        fonts.draw_text_fit(
+            pixmap,
+            Face::Mono,
+            12.5,
+            cx + 10.0,
+            cy + cell_h * 0.5 + 4.5,
+            label_room,
+            &entry.label,
+            TEXT_MUTED,
+        );
+    }
+    if truncated > 0 {
+        let index = shown;
+        let col = index % cols;
+        let row = index / cols;
+        let cx = inner_x + col as f32 * (cell_w + gap_x);
+        let cy = top + row as f32 * (cell_h + gap_y);
+        fill_rrect(pixmap, cx, cy, cell_w, cell_h, 4.0, BG_SUB, 255);
+        stroke_rrect(pixmap, cx, cy, cell_w, cell_h, 4.0, 1.0, BORDER_SUB, 255);
+        fonts.draw_text(
+            pixmap,
+            Face::MonoBold,
+            13.0,
+            cx + 10.0,
+            cy + cell_h * 0.5 + 4.5,
+            &format!("+{} more", count - shown),
+            TEXT_MUTED,
+        );
+    }
+}
+
+/// Thermal-strain colour thresholds shared with `llama-view`.
+fn strain_color(strain: f32) -> Rgb {
+    if strain >= 100.0 {
+        RED
+    } else if strain >= 75.0 {
+        AMBER
+    } else if strain >= 50.0 {
+        MAGENTA
+    } else {
+        SKY
+    }
+}
+
+fn temp_text(entry: &TempEntry) -> String {
+    if entry.show_tenths {
+        format!("{:.1}°", entry.celsius)
+    } else {
+        format!("{:.0}°", entry.celsius)
     }
 }
 
@@ -1471,12 +1488,7 @@ fn draw_timeline(
         fonts,
         x + w - 14.0,
         y + 22.0,
-        &[
-            (CRIMSON, "WRITE"),
-            (CYAN, "READ"),
-            (GOLD, "HEAT"),
-            (GREEN, "YIELD"),
-        ],
+        &[(CRIMSON, "WRITE"), (CYAN, "READ"), (GOLD, "HEAT")],
     );
 
     let plot_x = x + 64.0;
@@ -1485,9 +1497,9 @@ fn draw_timeline(
     let plot_h = h - 48.0;
     fill_rrect(pixmap, plot_x, plot_y, plot_w, plot_h, 4.0, BG_DARK, 255);
 
-    let mid_y = plot_y + plot_h * 0.54;
+    let mid_y = plot_y + plot_h * 0.50;
     let top_h = mid_y - plot_y - 6.0;
-    let bot_h = plot_y + plot_h - mid_y - 16.0;
+    let bot_h = plot_y + plot_h - mid_y - 6.0;
 
     // Gridlines
     for gy in [
@@ -1582,25 +1594,6 @@ fn draw_timeline(
                 let bh = rn * bot_h;
                 fill_rect(pixmap, cx + 1.0, mid_y + 2.0, bar_w, bh, CYAN, 195);
             }
-            // Yield efficiency heatmap strip at bottom edge
-            let y_col = if pt.yield_tok_j > 1.1 {
-                GREEN
-            } else if pt.yield_tok_j > 0.5 {
-                AMBER
-            } else if pt.yield_tok_j > 0.05 {
-                CRIMSON
-            } else {
-                hex(0x131927)
-            };
-            fill_rect(
-                pixmap,
-                cx + 1.0,
-                plot_y + plot_h - 10.0,
-                bar_w,
-                7.0,
-                y_col,
-                255,
-            );
 
             let tn = (pt.thermal_pct / 125.0).clamp(0.0, 1.0);
             thermal_pts.push((cx + col_w * 0.5, mid_y - tn * top_h));
@@ -1660,19 +1653,19 @@ fn draw_recent(
         &[(hex(0x2648F0), "cache"), (SKY, "new"), (GOLD, "out")],
     );
 
-    // Column X anchors across 1892px width
+    // Column X anchors across 1892px width. With YIELD gone, MODEL gains
+    // 100px and MIX gains 35px without crowding any neighbour.
     let c_id = x + 16.0;
     let c_time = x + 82.0;
     let c_model = x + 178.0;
-    let c_state = x + 530.0;
-    let c_prompt_r = x + 760.0;
-    let c_cache_r = x + 865.0;
-    let c_new_r = x + 975.0;
-    let c_out_r = x + 1085.0;
-    let c_write_r = x + 1210.0;
-    let c_yield_r = x + 1345.0;
-    let c_dur_r = x + 1445.0;
-    let c_bar = x + 1470.0;
+    let c_state = x + 630.0;
+    let c_prompt_r = x + 860.0;
+    let c_cache_r = x + 965.0;
+    let c_new_r = x + 1075.0;
+    let c_out_r = x + 1185.0;
+    let c_write_r = x + 1310.0;
+    let c_dur_r = x + 1395.0;
+    let c_bar = x + 1435.0;
     let bar_w = x + w - 16.0 - c_bar;
 
     let hy = y + 50.0;
@@ -1701,15 +1694,6 @@ fn draw_recent(
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_new_r, hy, "NEW", TEXT_DIM);
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_out_r, hy, "OUT", TEXT_DIM);
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_write_r, hy, "t/s", TEXT_DIM);
-    fonts.draw_text_right(
-        pixmap,
-        Face::MonoBold,
-        12.0,
-        c_yield_r,
-        hy,
-        "YIELD",
-        TEXT_DIM,
-    );
     fonts.draw_text_right(pixmap, Face::MonoBold, 12.0, c_dur_r, hy, "DUR", TEXT_DIM);
     fonts.draw_text(pixmap, Face::MonoBold, 12.0, c_bar, hy, "MIX", TEXT_DIM);
     hline(pixmap, x + 12.0, y + 57.0, w - 24.0, DIVIDER);
@@ -1821,11 +1805,6 @@ fn draw_recent(
         };
         fonts.draw_text_right(pixmap, Face::MonoBold, 13.0, c_write_r, ry, &w_s, CRIMSON);
 
-        let y_s = match row.yield_tok_j {
-            Some(v) => format!("{v:.2} t/J"),
-            None => "--".into(),
-        };
-        fonts.draw_text_right(pixmap, Face::MonoBold, 13.0, c_yield_r, ry, &y_s, GREEN);
         fonts.draw_text_right(pixmap, Face::Mono, 13.0, c_dur_r, ry, &row.dur, TEXT_MUTED);
 
         let total = row.prompt_tok.saturating_add(row.output_tok).max(1) as f32;
@@ -1916,82 +1895,6 @@ fn draw_legend_right(
         fill_rrect(pixmap, rx, baseline_y - 9.0, 9.0, 9.0, 2.0, col, 255);
         rx -= 18.0;
     }
-}
-
-fn collect_temp_chips(snap: &WireSnapshot) -> Vec<(String, f32, f32)> {
-    let mut out = Vec::new();
-    let mut nv_idx = 0usize;
-    let mut saw_cpu = false;
-    let mut saw_cool = false;
-    let mut saw_vrm = false;
-    let mut saw_nic = false;
-    for t in &snap.temps {
-        let c = f32::from(t.tenths) / 10.0;
-        if t.chip == "k10temp" || t.chip == "coretemp" {
-            if !saw_cpu {
-                saw_cpu = true;
-                out.push((
-                    "CPU".into(),
-                    c,
-                    ((c - 48.0) / 34.0 * 100.0).clamp(0.0, 125.0),
-                ));
-            }
-        } else if t.chip.starts_with("z53") || t.chip.contains("kraken") {
-            if !saw_cool {
-                saw_cool = true;
-                out.push((
-                    "COOL".into(),
-                    c,
-                    ((c - 27.0) / 11.0 * 100.0).clamp(0.0, 125.0),
-                ));
-            }
-        } else if t.chip.starts_with("nvme") && t.sensor.eq_ignore_ascii_case("Composite") {
-            out.push((
-                format!("NV{nv_idx}"),
-                c,
-                ((c - 40.0) / 25.0 * 100.0).clamp(0.0, 125.0),
-            ));
-            nv_idx += 1;
-        } else if (t.chip.starts_with("nct") || t.chip.starts_with("it87"))
-            && t.sensor.starts_with("AUXTIN1")
-            && !saw_vrm
-        {
-            saw_vrm = true;
-            out.push((
-                "VRM".into(),
-                c,
-                ((c - 40.0) / 35.0 * 100.0).clamp(0.0, 125.0),
-            ));
-        } else if (t.chip.starts_with("r8169")
-            || t.chip.starts_with("igc")
-            || t.chip.starts_with("igb"))
-            && !saw_nic
-        {
-            saw_nic = true;
-            out.push((
-                "NIC".into(),
-                c,
-                ((c - 40.0) / 35.0 * 100.0).clamp(0.0, 125.0),
-            ));
-        }
-    }
-    if out.is_empty() {
-        if let Some(c) = snap.host.cpu_c {
-            out.push((
-                "CPU".into(),
-                c,
-                ((c - 48.0) / 34.0 * 100.0).clamp(0.0, 125.0),
-            ));
-        }
-        if let Some(c) = snap.host.coolant_c {
-            out.push((
-                "COOL".into(),
-                c,
-                ((c - 27.0) / 11.0 * 100.0).clamp(0.0, 125.0),
-            ));
-        }
-    }
-    out
 }
 
 fn collect_display_gpus(snap: &WireSnapshot) -> Vec<GpuWire> {
