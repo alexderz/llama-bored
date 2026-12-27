@@ -6,6 +6,53 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.11.1 — 2026-12-27
+
+On-demand frame generation and publishing in `llama-screen`, live DRM
+connector/DPMS/hotplug awareness, change-gated overlay decoding, and
+idle-adaptive built-in telemetry pacing.
+
+### Added
+
+- `llama-screen` watches the parent directory of `frame_path` with Linux
+  `inotify` (`IN_OPEN | IN_ONLYDIR | IN_DONT_FOLLOW`) when `frame_on_demand`
+  is enabled (default `true`). One initial frame is published at startup so
+  `frame.rgb` exists for `llama-cast check` and the first viewer open; writes
+  then pause until a viewer opens `frame.rgb` and remain active for
+  `frame_demand_ttl_s` seconds (default `5.0`, range `1.0..=60.0`). If
+  `inotify` cannot be initialized, `llama-screen` logs a warning and falls back
+  to continuous publishing.
+- `llama-screen` queries cached DRM connector status (`get_connector(...,
+  false)`) and the connector's `DPMS` property via DRM ioctls: scanout pauses
+  while a display is asleep (DPMS non-zero) or disconnected, dumb buffers are
+  released on disconnect, and disconnected outputs re-probe every 2 seconds for
+  hotplug recovery (including headless startup when `drm = true`).
+- `llama-screen` accepts optional `frame_on_demand` (default `true`),
+  `frame_demand_ttl_s` (default `5.0`, range `1.0..=60.0`), and `idle_fps`
+  (default `1`, range `1..=10`, capped at `fps`) in `screen.toml`.
+
+### Changed
+
+- When neither a DRM display nor a `frame.rgb` viewer is active, `llama-screen`
+  skips overlay reads, telemetry reads, CPU rendering, DRM blits, and
+  `frame.rgb` writes, waking in under 1 ms via `poll(2)` on the `inotify`
+  descriptor while petting the systemd watchdog every second.
+- `OverlayReader::read_into_if_changed` caches the file `fstat` signature and
+  header identity (`seq`, `unix_ms`) and validates only the 32-byte header when
+  unchanged, avoiding 6.2 MB payload reads, RGBA conversions, and redundant
+  output writes between external overlay updates.
+- When no overlay is active and telemetry reports no running, queued, or
+  in-flight inference work, `llama-screen` paces built-in dashboard renders to
+  `idle_fps`.
+
+### Tests
+
+- `llama-screen` tests cover `FrameDemand` `IN_OPEN` activation, sub-millisecond
+  `wait_or_sleep` wakeup, non-self-triggering atomic `FramePublisher::publish`
+  cycles, TTL expiry, `OverlayReader::read_into_if_changed` state transitions,
+  and config defaults and bounds for `frame_on_demand`, `frame_demand_ttl_s`,
+  and `idle_fps`.
+
 ## 0.11.0 — 2026-12-26
 
 Opt-in external `LBFR0001` frame overlays for the 1080p dashboard and the

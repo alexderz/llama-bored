@@ -7,6 +7,9 @@
 # Render cadence in frames per second (1..=10). 4 fps uses ~1-3% CPU on a 16-core host.
 fps = 4
 
+# Reduced render cadence when built-in telemetry is idle (1..=10, capped at fps).
+idle_fps = 1
+
 # Output directly to a connected Linux DRM/KMS monitor via dumb buffers (0% GPU compute).
 drm = true
 
@@ -16,6 +19,12 @@ drm = true
 # Publish atomic 1920x1080 RGB24 frames for llama-cast (`source = "frame"`).
 write_frame = true
 frame_path = "/run/llama-screen/frame.rgb"
+
+# Gate frame.rgb publishing on viewer demand (Linux inotify IN_OPEN on the parent directory).
+# One initial frame is published at startup; subsequent writes pause until a viewer opens
+# frame_path and continue for frame_demand_ttl_s seconds (1.0..=60.0) after the last open.
+frame_on_demand = true
+frame_demand_ttl_s = 5.0
 
 # Label shown on the Effort card badge to mirror your light.toml feed choice.
 led_feed_label = "THERMAL"

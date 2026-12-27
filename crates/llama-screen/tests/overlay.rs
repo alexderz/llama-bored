@@ -10,7 +10,7 @@ use llama_core::framefile::{
     FRAME_FILE_BYTES, FRAME_HEIGHT, FRAME_PAYLOAD_BYTES, FRAME_WIDTH, FrameHeader, HEADER_BYTES,
     encode_header,
 };
-use llama_screen::overlay::OverlayReader;
+use llama_screen::overlay::{OverlayReader, OverlayStatus};
 
 struct Scratch(PathBuf);
 
@@ -176,4 +176,87 @@ fn read_into_reuses_preallocated_pixmap_and_leaves_it_untouched_on_refusal() {
     // Wrong-sized target pixmap is rejected without panic.
     let mut small = tiny_skia::Pixmap::new(64, 64).expect("small");
     assert!(!reader.read_into(&mut small, 1_000_000));
+}
+
+fn write_frame_color(path: &Path, seq: u32, unix_ms: u64, rgb0: (u8, u8, u8)) {
+    let mut bytes = vec![0_u8; FRAME_FILE_BYTES];
+    bytes[..HEADER_BYTES].copy_from_slice(&encode_header(FrameHeader {
+        width: FRAME_WIDTH,
+        height: FRAME_HEIGHT,
+        seq,
+        unix_ms,
+    }));
+    bytes[HEADER_BYTES] = rgb0.0;
+    bytes[HEADER_BYTES + 1] = rgb0.1;
+    bytes[HEADER_BYTES + 2] = rgb0.2;
+    std::fs::write(path, &bytes).expect("write frame");
+}
+
+#[test]
+fn read_into_if_changed_skips_unchanged_and_tracks_staleness_and_replacement() {
+    let scratch = Scratch::new("if-changed");
+    let path = scratch.path().join("screen.rgb");
+    let mut pixmap = tiny_skia::Pixmap::new(FRAME_WIDTH, FRAME_HEIGHT).expect("pixmap");
+    pixmap.fill(tiny_skia::Color::from_rgba8(5, 6, 7, 255));
+    let mut reader = OverlayReader::new(&path, Duration::from_secs(5));
+
+    // Missing file -> Inactive.
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_000_000),
+        OverlayStatus::Inactive
+    );
+
+    // First read of a fresh frame -> Updated.
+    write_frame_color(&path, 1, 1_000_000, (11, 22, 33));
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_000_000),
+        OverlayStatus::Updated
+    );
+    let p = pixmap.pixel(0, 0).expect("pixel");
+    assert_eq!((p.red(), p.green(), p.blue()), (11, 22, 33));
+
+    // Subsequent read while unchanged and fresh -> Unchanged (does not re-decode into pixmap).
+    pixmap.fill(tiny_skia::Color::from_rgba8(77, 88, 99, 255));
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_004_999),
+        OverlayStatus::Unchanged
+    );
+    let sentinel = pixmap.pixel(0, 0).expect("pixel");
+    assert_eq!(
+        (sentinel.red(), sentinel.green(), sentinel.blue()),
+        (77, 88, 99),
+        "Unchanged must skip copying the 6.2 MB pixel payload"
+    );
+
+    // Same unchanged file aging past stale_after_s -> Inactive and clears cache.
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_005_001),
+        OverlayStatus::Inactive
+    );
+
+    // Atomic replacement (tmp + rename) with a fresh frame -> Updated.
+    let tmp = scratch.path().join("screen.rgb.tmp");
+    write_frame_color(&tmp, 2, 1_006_000, (44, 55, 66));
+    std::fs::rename(&tmp, &path).expect("atomic rename");
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_006_000),
+        OverlayStatus::Updated
+    );
+    let p2 = pixmap.pixel(0, 0).expect("pixel");
+    assert_eq!((p2.red(), p2.green(), p2.blue()), (44, 55, 66));
+
+    // Another unchanged read -> Unchanged.
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_006_500),
+        OverlayStatus::Unchanged
+    );
+
+    // In-place overwrite with a new seq (even within the same mtime tick) -> Updated.
+    write_frame_color(&path, 3, 1_006_500, (90, 91, 92));
+    assert_eq!(
+        reader.read_into_if_changed(&mut pixmap, 1_006_500),
+        OverlayStatus::Updated
+    );
+    let p3 = pixmap.pixel(0, 0).expect("pixel");
+    assert_eq!((p3.red(), p3.green(), p3.blue()), (90, 91, 92));
 }

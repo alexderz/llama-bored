@@ -1,6 +1,6 @@
 [package]
 name = "llama-screen"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 publish = false
 license.workspace = true
@@ -18,7 +18,7 @@ drm = { workspace = true }
 fontdue = { workspace = true }
 llama-core = { path = "../llama-core" }
 png = { workspace = true }
-rustix = { workspace = true, features = ["fs", "process", "time"] }
+rustix = { workspace = true, features = ["event", "fs", "process", "time"] }
 sd-notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

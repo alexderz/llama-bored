@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use drm::Device as BasicDevice;
 use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::dumbbuffer::DumbBuffer;
-use drm::control::{Device as ControlDevice, Mode, connector, crtc, framebuffer};
+use drm::control::{Device as ControlDevice, Mode, connector, crtc, framebuffer, property};
 use tiny_skia::Pixmap;
 
 struct Card(File);
@@ -27,11 +27,23 @@ impl AsFd for Card {
 impl BasicDevice for Card {}
 impl ControlDevice for Card {}
 
+/// Live presence and power state of the opened DRM connector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectorStatus {
+    /// Connector is physically connected and DPMS is on (or DPMS is not exposed).
+    Active,
+    /// Connector is physically connected, but DPMS is standby, suspend, or off.
+    Asleep,
+    /// Connector is disconnected or no longer queryable.
+    Disconnected,
+}
+
 /// Live DRM dumb-buffer scanout target.
 pub struct DrmDisplay {
     card: Card,
     crtc: crtc::Handle,
     connector: connector::Handle,
+    dpms_prop: Option<property::Handle>,
     mode: Mode,
     width: u32,
     height: u32,
@@ -109,6 +121,13 @@ impl DrmDisplay {
             ));
         };
 
+        let dpms_prop = card.get_properties(connector).ok().and_then(|props| {
+            props.iter().find_map(|(&prop_h, _)| {
+                let info = card.get_property(prop_h).ok()?;
+                (info.name().to_bytes() == b"DPMS").then_some(prop_h)
+            })
+        });
+
         let (w, h) = mode.size();
         let width = u32::from(w);
         let height = u32::from(h);
@@ -123,6 +142,7 @@ impl DrmDisplay {
             card,
             crtc,
             connector,
+            dpms_prop,
             mode,
             width,
             height,
@@ -184,6 +204,27 @@ impl DrmDisplay {
         let _ = self.card.dirty_framebuffer(fb, &[]);
         self.front = back;
         Ok(())
+    }
+
+    /// Query cached kernel connector presence and DPMS power level via DRM ioctls.
+    ///
+    /// Uses `force_probe = false` so this never stalls on DDC/I2C probing.
+    #[must_use]
+    pub fn connector_status(&self) -> ConnectorStatus {
+        let Ok(info) = self.card.get_connector(self.connector, false) else {
+            return ConnectorStatus::Disconnected;
+        };
+        if info.state() != connector::State::Connected {
+            return ConnectorStatus::Disconnected;
+        }
+        if let Some(dpms_h) = self.dpms_prop
+            && let Ok(props) = self.card.get_properties(self.connector)
+            && let Some((_, &val)) = props.iter().find(|&(&h, _)| h == dpms_h)
+            && val != 0
+        {
+            return ConnectorStatus::Asleep;
+        }
+        ConnectorStatus::Active
     }
 
     #[must_use]
