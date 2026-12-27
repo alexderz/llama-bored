@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use llama_screen::config::{Config, ConfigError, DEFAULT_FPS, MAX_FPS};
+use llama_screen::config::{
+    Config, ConfigError, DEFAULT_FPS, DEFAULT_FRAME_DEMAND_TTL_S, DEFAULT_IDLE_FPS, MAX_FPS,
+};
 
 fn example_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/screen.example.toml")
@@ -14,8 +16,13 @@ fn empty_config_uses_safe_defaults() {
     let cfg = Config::from_toml("").expect("empty config is valid");
     assert_eq!(cfg.fps, DEFAULT_FPS);
     assert_eq!(cfg.fps, 4);
+    assert_eq!(cfg.idle_fps, DEFAULT_IDLE_FPS);
+    assert_eq!(cfg.idle_fps, 1);
     assert!(cfg.drm, "DRM output defaults on");
     assert!(cfg.write_frame, "frame publishing defaults on");
+    assert!(cfg.frame_on_demand, "frame demand gating defaults on");
+    assert_eq!(cfg.frame_demand_ttl_s, DEFAULT_FRAME_DEMAND_TTL_S);
+    assert_eq!(cfg.frame_demand_ttl_s, 5.0);
     assert_eq!(cfg.frame_path, PathBuf::from("/run/llama-screen/frame.rgb"));
     assert_eq!(
         cfg.snapshot_path,
@@ -36,11 +43,57 @@ fn empty_config_uses_safe_defaults() {
 fn shipped_example_config_parses() {
     let cfg = Config::load(&example_path()).expect("packaging/screen.example.toml must parse");
     assert_eq!(cfg.fps, 4);
+    assert_eq!(cfg.idle_fps, 1);
     assert!(cfg.drm);
     assert!(cfg.write_frame);
+    assert!(cfg.frame_on_demand);
+    assert_eq!(cfg.frame_demand_ttl_s, 5.0);
     assert_eq!(cfg.frame_path, PathBuf::from("/run/llama-screen/frame.rgb"));
     assert_eq!(cfg.led_feed_label, "THERMAL");
     assert!(!cfg.overlay_enabled);
+}
+
+#[test]
+fn demand_and_idle_fps_fields_validate() {
+    let cfg = Config::from_toml(
+        "frame_on_demand = false\n\
+         frame_demand_ttl_s = 12.5\n\
+         idle_fps = 2\n",
+    )
+    .expect("valid demand and idle_fps config");
+    assert!(!cfg.frame_on_demand);
+    assert_eq!(cfg.frame_demand_ttl_s, 12.5);
+    assert_eq!(cfg.idle_fps, 2);
+
+    assert!(Config::from_toml("frame_demand_ttl_s = 1.0").is_ok());
+    assert!(Config::from_toml("frame_demand_ttl_s = 60.0").is_ok());
+    assert!(Config::from_toml("idle_fps = 1").is_ok());
+    assert!(Config::from_toml(&format!("idle_fps = {MAX_FPS}")).is_ok());
+
+    assert!(matches!(
+        Config::from_toml("frame_demand_ttl_s = 0.99"),
+        Err(ConfigError::FrameDemandTtl)
+    ));
+    assert!(matches!(
+        Config::from_toml("frame_demand_ttl_s = 60.1"),
+        Err(ConfigError::FrameDemandTtl)
+    ));
+    assert!(matches!(
+        Config::from_toml("frame_demand_ttl_s = nan"),
+        Err(ConfigError::FrameDemandTtl)
+    ));
+    assert!(matches!(
+        Config::from_toml("frame_demand_ttl_s = inf"),
+        Err(ConfigError::FrameDemandTtl)
+    ));
+    assert!(matches!(
+        Config::from_toml("idle_fps = 0"),
+        Err(ConfigError::IdleFps)
+    ));
+    assert!(matches!(
+        Config::from_toml(&format!("idle_fps = {}", MAX_FPS + 1)),
+        Err(ConfigError::IdleFps)
+    ));
 }
 
 #[test]
