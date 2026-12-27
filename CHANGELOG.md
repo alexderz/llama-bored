@@ -60,6 +60,11 @@ Opt-in external `LBFR0001` frame overlays for the 1080p dashboard and the
   `strata_telemetry.v1` payloads alongside null, missing, and out-of-range
   fail-closed behavior while keeping legacy Strata fixtures unchanged.
 
+### Dependencies
+
+- Bump `serde` (`serde_core`, `serde_derive`) from `1.0.229` (yanked on
+  crates.io) to `1.0.230`.
+
 ## 0.10.1 — 2026-12-07
 
 Pillar 3 is now TEMPS: every host temperature on one card, and the tok/J and
