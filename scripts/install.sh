@@ -1310,7 +1310,7 @@ config_scan() {
       return s
     }
     function allowed(n) {
-      return n == "writer" || n == "snapshot" || n == "dial" || n == "upload" || n == "bands" || n == "hysteresis" || n == "display"
+      return n == "writer" || n == "snapshot" || n == "dial" || n == "upload" || n == "bands" || n == "hysteresis" || n == "display" || n == "overlay"
     }
     function bracket_delta(s,    i, c, q, d) {
       q = ""

@@ -17,6 +17,7 @@ NotifyAccess=main
 User=llama-screen
 Group=llama-view
 SupplementaryGroups=llama-watch video
+SupplementaryGroups=llama-overlay
 RuntimeDirectory=llama-screen
 RuntimeDirectoryMode=0750
 ExecStart=/usr/local/libexec/llama-bored/llama-screen run --config /etc/llama-bored/screen.toml
@@ -58,6 +59,7 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 ReadOnlyPaths=/run/llama-watch
+ReadOnlyPaths=-/run/llama-bored-overlay
 InaccessiblePaths=/sys
 
 # --- devices: only a DRM render/primary node (dumb buffers, no GPU compute)

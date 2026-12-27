@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use llama_core::log::{self, Priority};
 use llama_screen::canvas::FontBank;
@@ -10,6 +10,7 @@ use llama_screen::config::Config;
 use llama_screen::demo;
 use llama_screen::drm_out::DrmDisplay;
 use llama_screen::frame_out::FramePublisher;
+use llama_screen::overlay::OverlayReader;
 use llama_screen::reader;
 use llama_screen::render::{HEIGHT, WIDTH, render_frame};
 use sd_notify::NotifyState;
@@ -195,6 +196,15 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let mut fonts = FontBank::load();
     let period = Duration::from_secs_f64(1.0 / f64::from(cfg.fps));
+    let mut overlay_reader = if cfg.overlay_enabled {
+        Some(OverlayReader::new(
+            &cfg.overlay_frame_path,
+            Duration::from_secs_f64(cfg.overlay_stale_after_s),
+        ))
+    } else {
+        None
+    };
+    let mut overlay_active = false;
     let _ = sd_notify::notify(&[NotifyState::Ready]);
 
     let mut drm_err_logged = false;
@@ -202,16 +212,40 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     loop {
         let tick_start = Instant::now();
-        let snap = reader::read_snapshot(&cfg.snapshot_path).ok();
-        let dash = reader::read_dash(&cfg.dash_path).ok();
-
-        render_frame(
-            &mut pixmap,
-            &mut fonts,
-            snap.as_ref(),
-            dash.as_ref(),
-            &cfg.led_feed_label,
-        );
+        let now_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let has_overlay = overlay_reader
+            .as_mut()
+            .is_some_and(|reader| reader.read_into(&mut pixmap, now_unix_ms));
+        if has_overlay {
+            if !overlay_active {
+                overlay_active = true;
+                log::emit(
+                    &mut log::Stderr,
+                    Priority::Info,
+                    "overlay: external frame active",
+                );
+            }
+        } else {
+            if overlay_active {
+                overlay_active = false;
+                log::emit(
+                    &mut log::Stderr,
+                    Priority::Info,
+                    "overlay: external frame unavailable; built-in telemetry",
+                );
+            }
+            let snap = reader::read_snapshot(&cfg.snapshot_path).ok();
+            let dash = reader::read_dash(&cfg.dash_path).ok();
+            render_frame(
+                &mut pixmap,
+                &mut fonts,
+                snap.as_ref(),
+                dash.as_ref(),
+                &cfg.led_feed_label,
+            );
+        }
 
         if let Some(disp) = drm_display.as_mut() {
             match disp.present(&pixmap) {

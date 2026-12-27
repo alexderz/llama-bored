@@ -14,5 +14,6 @@ pub mod config;
 pub mod demo;
 pub mod drm_out;
 pub mod frame_out;
+pub mod overlay;
 pub mod reader;
 pub mod render;

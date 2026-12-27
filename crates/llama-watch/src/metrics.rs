@@ -1474,6 +1474,32 @@ struct StrataDoc {
     #[serde(deserialize_with = "newest_request")]
     requests: Option<StrataRequest>,
     conversation_cache: StrataConvCache,
+    #[serde(deserialize_with = "opt_object")]
+    kv: Option<StrataKv>,
+    #[serde(deserialize_with = "opt_object")]
+    moe: Option<StrataMoe>,
+}
+
+/// Additive `strata_telemetry.v1` `kv` object.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StrataKv {
+    #[serde(deserialize_with = "number")]
+    used_tokens: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    total_tokens: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    utilization_pct: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    prefix_hit_pct: Option<f64>,
+}
+
+/// Additive `strata_telemetry.v1` `moe` object (`null` on dense models).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StrataMoe {
+    #[serde(deserialize_with = "number")]
+    vram_hit_pct: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1543,6 +1569,12 @@ struct StrataLive {
     tok_s_mean: Option<f64>,
     #[serde(deserialize_with = "number")]
     prefill_tok_s_mean: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    prefill_tok_s: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    decode_tok_s: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    active_batch_size: Option<f64>,
     #[serde(deserialize_with = "number")]
     parallel: Option<f64>,
     #[serde(deserialize_with = "number")]
@@ -1628,6 +1660,8 @@ struct StrataTotals {
     drafts_offered: Option<f64>,
     #[serde(deserialize_with = "number")]
     drafts_accepted: Option<f64>,
+    #[serde(deserialize_with = "number")]
+    draft_rounds: Option<f64>,
 }
 
 /// One finished request of `requests[]`.
@@ -1684,6 +1718,20 @@ fn word<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
 /// A JSON bool; any other value is `None`.
 fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
+}
+
+/// An optional JSON object deserialized into `T`; `null` or any non-object
+/// value becomes `None` instead of failing the enclosing document.
+fn opt_object<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Object(_) => Ok(serde_json::from_value(value).ok()),
+        _ => Ok(None),
+    }
 }
 
 /// A non-negative number, or a string that is one (Strata sends
@@ -2050,6 +2098,19 @@ fn unit(value: Option<f64>) -> Option<f64> {
     value.filter(|v| *v <= 1.0)
 }
 
+/// A 0..=100 percentage converted to a 0..=1 ratio; out-of-range or non-finite
+/// values are `None`.
+fn pct_ratio(value: Option<f64>) -> Option<f64> {
+    value
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        .map(|v| v / 100.0)
+}
+
+/// A finite, non-negative whole number that fits in `u64`.
+fn whole_u64(value: f64) -> Option<u64> {
+    (value.fract() == 0.0).then(|| finite_u64(value)).flatten()
+}
+
 /// Strata's `/metrics` JSON (not Prometheus text).
 ///
 /// - decode: `totals.output_tokens` (finished requests) plus
@@ -2059,25 +2120,27 @@ fn unit(value: Option<f64>) -> Option<f64> {
 ///   restart zeroes it, which [`counter_delta`] already treats as a restart.
 /// - prompt and cached: `totals.prompt_tokens` and `totals.reused` (the
 ///   reused prefix is part of the prompt, as SGLang's cached counter is).
-/// - running: 1 while `live.state` is `reading` or `generating`, 0 when
-///   `idle`; queued: `live.queued`.
+/// - running: `live.active_batch_size` when present (`strata_telemetry.v1`),
+///   else `live.running` in parallel mode, else 1 while `live.state` is
+///   `reading` or `generating`, 0 when `idle`; queued: `live.queued`.
 /// - speculative decoding (#54): `totals.drafts_offered` are the draft
-///   tokens and `drafts_accepted` the accepted ones. Strata counts no draft
-///   rounds, so there is no step length.
+///   tokens, `drafts_accepted` the accepted ones, and `totals.draft_rounds`
+///   the verification rounds when reported (`strata_telemetry.v1`, else `None`).
 /// - engine speeds (#54): prefill is Δ(`prompt_tokens` − `reused`) over
 ///   Δ`prompt_ms`, decode Δ`output_tokens` over Δ`decode_ms` (Strata's
 ///   decode time covers every output token, so none is skipped), through
 ///   [`speeds::window`] like vLLM's histograms, `totals.requests` the count.
-/// - the newest finished request's expert cache `hit_rate` and
-///   `pcie_share` (#54), as gauges.
-/// - KV (#79): capacity is `engine.context` × `engine.batch_slots` (one
-///   slot when absent); in use is the sum over `live.slots[]` of each
-///   idle slot's `held_tokens` and each busy slot's `prompt_tokens` +
-///   `generated`, and the sessions are the slots holding any. Without
-///   `live.slots`, the request in flight's `prompt_tokens` + `generated`.
-///   The fill is in use over capacity.
-/// - no hit ratio: `totals` holds only lifetime sums, not the
-///   recent-window rate other backends report.
+/// - expert cache: `moe.vram_hit_pct / 100.0` when reported
+///   (`strata_telemetry.v1`), else the newest finished request's `hit_rate`,
+///   and its `pcie_share` (#54), as gauges.
+/// - KV (#79): `kv.used_tokens` / `kv.total_tokens` when reported
+///   (`strata_telemetry.v1`), falling back to `engine.context` ×
+///   `engine.batch_slots` and the `live.slots[]` / in-flight estimate while
+///   preserving slot session counts. `kv_fill` prefers `kv.utilization_pct /
+///   100.0` when valid, else `kv.ratio()`.
+/// - prefix cache hit ratio: `kv.prefix_hit_pct / 100.0` when reported
+///   (`strata_telemetry.v1`), else `None` (legacy `totals` holds only lifetime
+///   sums, not a recent-window rate).
 ///
 /// The facts carry `engine` (ctx, KV, and the [`ENGINE_KEYS`] values for
 /// SETUP) and `live` ([`EngineLive`]). `history` and `hardware` are never
@@ -2100,15 +2163,17 @@ pub fn parse_strata(body: &str) -> (MetricsSample, EngineFacts) {
         (None, Some(true)) => doc.live.generated.unwrap_or(0.0),
         _ => 0.0,
     };
-    let processing = match (parsed_live.running, busy) {
-        (Some(running), _) if parsed_live.parallel.is_some() => Some(f64::from(running)),
-        (_, busy) => busy.map(|busy| if busy { 1.0 } else { 0.0 }),
+    let active_batch = small(doc.live.active_batch_size);
+    let processing = match (active_batch, parsed_live.running, busy) {
+        (Some(active), _, _) => Some(f64::from(active)),
+        (None, Some(running), _) if parsed_live.parallel.is_some() => Some(f64::from(running)),
+        (None, _, busy) => busy.map(|busy| if busy { 1.0 } else { 0.0 }),
     };
     let totals = &doc.totals;
     let spec = match (totals.drafts_offered, totals.drafts_accepted) {
         (Some(offered), Some(accepted)) => match (finite_u64(offered), finite_u64(accepted)) {
             (Some(draft_tokens), Some(accepted)) => Some(SpecCounts {
-                drafts: None,
+                drafts: totals.draft_rounds.and_then(whole_u64),
                 draft_tokens,
                 accepted: accepted.min(draft_tokens),
             }),
@@ -2143,6 +2208,11 @@ pub fn parse_strata(body: &str) -> (MetricsSample, EngineFacts) {
     .reported();
     let newest = doc.requests.as_ref();
     let kv = strata_kv(&doc, busy);
+    let kv_fill =
+        pct_ratio(doc.kv.as_ref().and_then(|kv| kv.utilization_pct)).or_else(|| kv.ratio());
+    let cache_hit = pct_ratio(doc.kv.as_ref().and_then(|kv| kv.prefix_hit_pct));
+    let expert_hit = pct_ratio(doc.moe.as_ref().and_then(|moe| moe.vram_hit_pct))
+        .or_else(|| unit(newest.and_then(|r| r.hit_rate)));
     let sample = MetricsSample {
         n_decode_total: totals
             .output_tokens
@@ -2150,13 +2220,13 @@ pub fn parse_strata(body: &str) -> (MetricsSample, EngineFacts) {
         requests_processing: processing,
         prompt_total: totals.prompt_tokens.and_then(finite_u64),
         queued: doc.live.queued,
-        kv_fill: kv.ratio(),
+        kv_fill,
         kv,
-        cache_hit: None,
+        cache_hit,
         cached_total: totals.reused.and_then(finite_u64),
         spec,
         speeds,
-        expert_hit: unit(newest.and_then(|r| r.hit_rate)),
+        expert_hit,
         pcie_share: unit(newest.and_then(|r| r.pcie_share)),
         ..MetricsSample::default()
     };
@@ -2196,7 +2266,7 @@ fn strata_kv(doc: &StrataDoc, busy: Option<bool>) -> KvTokens {
         .and_then(finite_u64)
         .filter(|n| *n > 0)
         .unwrap_or(1);
-    let (used, sessions) = match &doc.live.slots {
+    let (slot_used, sessions) = match &doc.live.slots {
         Some(slots) => {
             let held: Vec<f64> = slots.iter().map(StrataSlot::tokens).collect();
             (
@@ -2213,7 +2283,17 @@ fn strata_kv(doc: &StrataDoc, busy: Option<bool>) -> KvTokens {
             _ => (None, None),
         },
     };
-    let capacity = context.and_then(|ctx| ctx.checked_mul(batch));
+    let slot_capacity = context.and_then(|ctx| ctx.checked_mul(batch));
+    let kv = doc.kv.as_ref();
+    let used = kv
+        .and_then(|kv| kv.used_tokens)
+        .and_then(whole_u64)
+        .or(slot_used);
+    let capacity = kv
+        .and_then(|kv| kv.total_tokens)
+        .and_then(whole_u64)
+        .filter(|n| *n > 0)
+        .or(slot_capacity);
     KvTokens {
         used: match (used, capacity) {
             (Some(used), Some(capacity)) => Some(used.min(capacity)),
@@ -2338,15 +2418,15 @@ fn strata_live(live: &StrataLive) -> EngineLive {
         prompt_total: count(live.prompt_total),
         generated: count(live.generated),
         max_tokens: count(live.max_tokens),
-        tok_s: rate(live.tok_s),
+        tok_s: rate(live.decode_tok_s).or_else(|| rate(live.tok_s)),
         tok_s_mean: rate(live.tok_s_mean),
-        prefill_tok_s_mean: rate(live.prefill_tok_s_mean),
+        prefill_tok_s_mean: rate(live.prefill_tok_s).or_else(|| rate(live.prefill_tok_s_mean)),
         requests: Vec::new(),
         request_slots: None,
         slot_ctx: None,
         instance: None,
         parallel: small(live.parallel),
-        running: small(live.running),
+        running: small(live.running).or_else(|| small(live.active_batch_size)),
         waiting: small(live.waiting),
         outside_slots: small(live.outside_slots),
         slots: live
@@ -3163,6 +3243,277 @@ sglang:generation_tokens_total{model_name=\"m\"} 80
             parse_metrics_full(Backend::Strata, STRATA),
             (sample, Some(facts))
         );
+    }
+
+    #[test]
+    fn strata_telemetry_v1_active_moe_payload() {
+        let body = r#"{
+            "schema": "strata_telemetry.v1",
+            "ts_ms": 1798349825450,
+            "pid": 52014,
+            "gpu_index": 1,
+            "engine_kind": "moe-engine",
+            "engine": {
+                "model": "demo-moe",
+                "kind": "moe-engine",
+                "max_context": 131072,
+                "expert_slots": 12000
+            },
+            "live": {
+                "state": "reading",
+                "queued": 0,
+                "phase": "reading",
+                "prompt_tokens": 16384,
+                "prompt_read": 8192,
+                "prompt_total": 16384,
+                "generated": 0,
+                "max_tokens": 2048,
+                "tok_s": null,
+                "prefill_tok_s_mean": 3100.0,
+                "prefill_tok_s": 3901.0,
+                "decode_tok_s": 88.5,
+                "active_batch_size": 1
+            },
+            "kv": {
+                "used_mib": null,
+                "total_mib": null,
+                "used_tokens": 16384,
+                "total_tokens": 131072,
+                "utilization_pct": 12.5,
+                "prefix_hit_pct": 62.5,
+                "prefix_hit_window_requests": 5
+            },
+            "moe": {
+                "vram_hit_pct": 94.2,
+                "hits_total": 47100,
+                "misses_total": 2900,
+                "pinned_count": 12000,
+                "pcie_mib_total": null,
+                "pcie_stall_ms": null
+            },
+            "totals": {
+                "requests": 5,
+                "prompt_tokens": 65536,
+                "reused": 40960,
+                "output_tokens": 1200,
+                "prompt_ms": 6420.0,
+                "decode_ms": 14117.6,
+                "drafts_offered": 1600,
+                "drafts_accepted": 1024,
+                "draft_rounds": 400,
+                "spec_accept_rate": 0.64
+            },
+            "requests": []
+        }"#;
+        assert!(is_strata_json(body));
+        let (sample, facts) = parse_strata(body);
+        assert_eq!(sample.kv_fill, Some(0.125));
+        assert_eq!(sample.cache_hit, Some(0.625));
+        assert!((sample.expert_hit.expect("expert_hit") - 0.942).abs() < 1e-12);
+        assert_eq!(
+            sample.spec,
+            Some(SpecCounts {
+                drafts: Some(400),
+                draft_tokens: 1600,
+                accepted: 1024,
+            })
+        );
+        assert_eq!(sample.requests_processing, Some(1.0));
+        assert_eq!(
+            sample.kv,
+            KvTokens {
+                used: Some(16384),
+                capacity: Some(131072),
+                cached: None,
+                sessions: Some(1),
+                approx: false,
+            }
+        );
+        let live = facts.live.expect("live");
+        assert_eq!(live.tok_s, Some(88.5));
+        assert_eq!(live.prefill_tok_s_mean, Some(3901.0));
+        assert_eq!(live.running, Some(1));
+    }
+
+    #[test]
+    fn strata_telemetry_v1_standalone_dense_payload() {
+        let body = r#"{
+            "schema": "strata_telemetry.v1",
+            "ts_ms": 1798349820123,
+            "pid": 41290,
+            "gpu_index": 0,
+            "engine_kind": "dense-engine",
+            "engine": {
+                "model": "demo-dense",
+                "kind": "dense-engine",
+                "max_context": 131072,
+                "context": "131072",
+                "batch_slots": 4,
+                "kv": "q8_0"
+            },
+            "live": {
+                "state": "generating",
+                "queued": 0,
+                "prompt_tokens": 8192,
+                "generated": 64,
+                "tok_s": 110.0,
+                "prefill_tok_s": null,
+                "decode_tok_s": 118.4,
+                "active_batch_size": 2,
+                "slots": [
+                    {
+                        "slot": 0,
+                        "state": "decoding",
+                        "prompt_tokens": 8192,
+                        "generated": 64,
+                        "held_tokens": 8256,
+                        "elapsed_s": 0.7,
+                        "tok_s": 118.4
+                    },
+                    {
+                        "slot": 1,
+                        "state": "idle",
+                        "held_tokens": 4096
+                    }
+                ]
+            },
+            "kv": {
+                "used_mib": 1536.0,
+                "total_mib": 4096.0,
+                "used_tokens": 12352,
+                "total_tokens": 524288,
+                "utilization_pct": 37.5,
+                "prefix_hit_pct": 84.2,
+                "prefix_hit_window_requests": 12
+            },
+            "moe": null,
+            "totals": {
+                "requests": 12,
+                "prompt_tokens": 98304,
+                "reused": 82772,
+                "output_tokens": 1536,
+                "prompt_ms": 1820.5,
+                "decode_ms": 12970.2,
+                "drafts_offered": 1200,
+                "drafts_accepted": 840,
+                "draft_rounds": 300,
+                "spec_accept_rate": 0.7
+            },
+            "requests": []
+        }"#;
+        let (sample, facts) = parse_strata(body);
+        assert_eq!(sample.expert_hit, None, "dense model has moe: null");
+        assert_eq!(
+            sample.kv_fill,
+            Some(0.375),
+            "MiB-backed utilization_pct overrides token ratio"
+        );
+        assert!((sample.cache_hit.expect("cache_hit") - 0.842).abs() < 1e-12);
+        assert_eq!(
+            sample.kv,
+            KvTokens {
+                used: Some(12352),
+                capacity: Some(524288),
+                cached: None,
+                sessions: Some(2),
+                approx: false,
+            }
+        );
+        assert_eq!(sample.requests_processing, Some(2.0));
+        assert_eq!(
+            sample.spec,
+            Some(SpecCounts {
+                drafts: Some(300),
+                draft_tokens: 1200,
+                accepted: 840,
+            })
+        );
+        let live = facts.live.expect("live");
+        assert_eq!(live.running, Some(2));
+        assert_eq!(live.tok_s, Some(118.4));
+        assert_eq!(live.prefill_tok_s_mean, None);
+    }
+
+    #[test]
+    fn strata_telemetry_v1_null_missing_and_out_of_range_fail_closed() {
+        // Direct pct_ratio boundary & non-finite checks.
+        assert_eq!(pct_ratio(None), None);
+        assert_eq!(pct_ratio(Some(-0.001)), None);
+        assert_eq!(pct_ratio(Some(100.001)), None);
+        assert_eq!(pct_ratio(Some(f64::NAN)), None);
+        assert_eq!(pct_ratio(Some(f64::INFINITY)), None);
+        assert_eq!(pct_ratio(Some(f64::NEG_INFINITY)), None);
+        assert_eq!(pct_ratio(Some(0.0)), Some(0.0));
+        assert_eq!(pct_ratio(Some(100.0)), Some(1.0));
+
+        // Out-of-range percentages, nulls, fractional draft_rounds and
+        // active_batch_size all fail closed to legacy fallbacks or None.
+        let mut doc: serde_json::Value = serde_json::from_str(STRATA).expect("fixture");
+        doc["kv"] = serde_json::json!({
+            "used_tokens": null,
+            "total_tokens": 0,
+            "utilization_pct": 100.1,
+            "prefix_hit_pct": -0.5
+        });
+        doc["moe"] = serde_json::json!({
+            "vram_hit_pct": 150.0
+        });
+        doc["totals"]["draft_rounds"] = serde_json::json!(12.5);
+        doc["live"]["active_batch_size"] = serde_json::json!(null);
+        doc["live"]["decode_tok_s"] = serde_json::json!(-5.0);
+        doc["live"]["prefill_tok_s"] = serde_json::json!(null);
+        let (sample, facts) = parse_strata(&doc.to_string());
+        assert_eq!(sample.kv_fill, Some(6960.0 / 524_288.0));
+        assert_eq!(sample.kv.used, Some(6960));
+        assert_eq!(sample.kv.capacity, Some(524_288));
+        assert_eq!(sample.kv.sessions, Some(2));
+        assert_eq!(sample.cache_hit, None);
+        assert_eq!(
+            sample.expert_hit,
+            Some(0.874),
+            "out-of-range vram_hit_pct falls back to newest request hit_rate"
+        );
+        assert_eq!(
+            sample.spec.and_then(|s| s.drafts),
+            None,
+            "non-integer draft_rounds rejected"
+        );
+        assert_eq!(sample.requests_processing, Some(1.0));
+        let live = facts.live.expect("live");
+        assert_eq!(live.tok_s, Some(31.5), "negative decode_tok_s falls back");
+        assert_eq!(
+            live.prefill_tok_s_mean,
+            Some(612.4),
+            "null prefill_tok_s falls back"
+        );
+
+        // Negative draft_rounds, negative utilization_pct, >100 prefix_hit_pct,
+        // negative vram_hit_pct, and non-object kv/moe also fail closed cleanly.
+        doc["kv"] = serde_json::json!({
+            "used_tokens": -10,
+            "total_tokens": -5,
+            "utilization_pct": -1.0,
+            "prefix_hit_pct": 100.5
+        });
+        doc["moe"] = serde_json::json!({ "vram_hit_pct": -0.1 });
+        doc["totals"]["draft_rounds"] = serde_json::json!(-3);
+        doc["live"]["active_batch_size"] = serde_json::json!(1.5);
+        let (sample, _) = parse_strata(&doc.to_string());
+        assert_eq!(sample.kv_fill, Some(6960.0 / 524_288.0));
+        assert_eq!(sample.cache_hit, None);
+        assert_eq!(sample.expert_hit, Some(0.874));
+        assert_eq!(sample.spec.and_then(|s| s.drafts), None);
+        assert_eq!(sample.requests_processing, Some(1.0));
+
+        // Malformed non-object kv/moe must not break the whole document.
+        doc["kv"] = serde_json::json!("unexpected");
+        doc["moe"] = serde_json::json!([1, 2, 3]);
+        doc["totals"]["draft_rounds"] = serde_json::json!(null);
+        let (sample, _) = parse_strata(&doc.to_string());
+        assert_eq!(sample.kv_fill, Some(6960.0 / 524_288.0));
+        assert_eq!(sample.cache_hit, None);
+        assert_eq!(sample.expert_hit, Some(0.874));
+        assert_eq!(sample.spec.and_then(|s| s.drafts), None);
     }
 
     /// #54: Strata is told by its JSON's shape, and nothing else is.

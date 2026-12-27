@@ -243,9 +243,14 @@ sudo systemctl restart kraken-lcd
   `/run/llama-screen/frame.rgb` (`0640 llama-screen:llama-view`, written
   with `O_EXCL | O_NOFOLLOW` and a same-directory `renameat`). The unit
   grants `DevicePolicy=closed` with only `DeviceAllow=char-drm rw` for the
-  dumb buffer, `ReadOnlyPaths=/run/llama-watch`, `InaccessiblePaths=/sys`,
-  `PrivateNetwork=yes` and `IPAddressDeny=any`. `llama-cast` reads the frame
-  through the shared `llama-view` group.
+  dumb buffer, `ReadOnlyPaths=/run/llama-watch`,
+  `ReadOnlyPaths=-/run/llama-bored-overlay` (opt-in external `LBFR0001`
+  overlay frame read through `SupplementaryGroups=llama-overlay`, disabled
+  by default; `kraken-lcd.service` grants the same read-only overlay
+  directory and group for its opt-in 320x320 overlay while keeping
+  `PrivateNetwork=yes`), `InaccessiblePaths=/sys`, `PrivateNetwork=yes` and
+  `IPAddressDeny=any`. `llama-cast` reads the frame through the shared
+  `llama-view` group.
 - **Failure behaviour.** A missing or corrupt snapshot still paints a full
   background (no crash). `llama-cast check` prints a note when `frame.rgb`
   is absent; in `run` mode `RawFrameSource` holds the last valid frame if

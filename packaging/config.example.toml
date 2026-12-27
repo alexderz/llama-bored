@@ -33,3 +33,9 @@ temp = [1, 1]
 [display]
 variant = "a1"                     # a1 | a3   (rotate_deg unchanged)
 rotate_deg = 0                      # 0 | 90 | 180 | 270, on top of the device orientation
+
+[overlay]
+# Optional external 320x320 LBFR0001 frame overlay (opt-in, disabled by default).
+# The path is a compile-time constant: /run/llama-bored-overlay/kraken.rgb (not configurable).
+enabled = false                     # true uses a fresh external frame when present
+stale_after_s = 5.0                 # 0.5..=60.0
