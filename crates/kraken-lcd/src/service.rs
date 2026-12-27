@@ -1216,6 +1216,8 @@ fn apply_watch_down<S: LcdSink>(
     if let Some(lcd) = state.sink.as_mut() {
         lcd.restore_stock();
     }
+    state.last_pixels = None;
+    state.overlay_seq = None;
     state.policy.mark_attempted(now);
     state.watch.last_restore = Some(now);
     state.watch.suppressed = true;

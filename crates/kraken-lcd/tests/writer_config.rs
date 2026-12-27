@@ -778,9 +778,12 @@ fn overlay_section_defaults_off_and_keeps_old_configs_identical() {
 #[test]
 fn overlay_stale_after_s_is_bounded() {
     for text in [
+        "[overlay]\nstale_after_s = -1.0\n",
         "[overlay]\nstale_after_s = 0.49\n",
         "[overlay]\nstale_after_s = 60.1\n",
         "[overlay]\nstale_after_s = nan\n",
+        "[overlay]\nstale_after_s = inf\n",
+        "[overlay]\nstale_after_s = -inf\n",
     ] {
         let cfg = Config::from_toml(text).expect("parses");
         assert!(matches!(
@@ -793,6 +796,7 @@ fn overlay_stale_after_s_is_bounded() {
             Config::from_toml(&format!("[overlay]\nstale_after_s = {value}\n")).expect("parses");
         assert!(cfg.validate().is_ok(), "{value}");
     }
-    // A path key in [overlay] is rejected at parse time.
+    // A path key or any unknown key in [overlay] is rejected at parse time.
     assert!(Config::from_toml("[overlay]\npath = \"/run/x\"\n").is_err());
+    assert!(Config::from_toml("[overlay]\nunknown = 1\n").is_err());
 }

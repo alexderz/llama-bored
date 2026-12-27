@@ -530,6 +530,21 @@ fn planted_snapshot_json_literal_is_rejected() {
 }
 
 #[test]
+fn planted_kraken_overlay_literals_are_rejected() {
+    let root = scratch("overlay-lit-file");
+    fs::write(root.join("reader.rs"), "let path = \"kraken.rgb\";\n").unwrap();
+    assert_hit(&root, "kraken.rgb");
+
+    let root = scratch("overlay-lit-dir");
+    fs::write(
+        root.join("reader.rs"),
+        "let path = \"/run/llama-bored-overlay\";\n",
+    )
+    .unwrap();
+    assert_hit(&root, "/run/llama-bored-overlay");
+}
+
+#[test]
 fn planted_parent_segment_inside_cfg_test_is_still_rejected() {
     let root = scratch("cfg-dot");
     fs::write(
@@ -1170,6 +1185,72 @@ fn planted_snapshot_type_alias_new_is_rejected() {
 }
 
 #[test]
+fn planted_overlay_new_of_etc_is_rejected() {
+    let root = scratch("overlay-new");
+    fs::write(
+        root.join("present.rs"),
+        "fn go() { OverlayReader::new(Path::new(\"/etc/x\"), std::time::Duration::from_secs(5)); }\n",
+    )
+    .unwrap();
+    assert_hit(&root, "OverlayReader");
+}
+
+#[test]
+fn planted_overlay_new_alias_is_rejected() {
+    let root = scratch("overlay-alias");
+    fs::write(
+        root.join("present.rs"),
+        "use crate::overlay_reader::OverlayReader as O;\nfn go() { O::new(Path::new(\"/etc/x\"), std::time::Duration::from_secs(5)); }\n",
+    )
+    .unwrap();
+    assert_hit(&root, "OverlayReader");
+}
+
+#[test]
+fn planted_overlay_new_ufcs_is_rejected() {
+    let root = scratch("overlay-ufcs");
+    fs::write(
+        root.join("present.rs"),
+        "fn go() { <OverlayReader>::new(Path::new(\"/etc/x\"), std::time::Duration::from_secs(5)); }\n",
+    )
+    .unwrap();
+    assert_hit(&root, "OverlayReader");
+}
+
+#[test]
+fn planted_overlay_path_ufcs_new_is_rejected() {
+    let root = scratch("overlay-path-ufcs");
+    fs::write(
+        root.join("present.rs"),
+        "fn go(p: &Path) { <crate::overlay_reader::OverlayReader>::new(p, std::time::Duration::from_secs(5)); }\n",
+    )
+    .unwrap();
+    assert_hit(&root, "OverlayReader");
+}
+
+#[test]
+fn planted_overlay_type_alias_new_is_rejected() {
+    let root = scratch("overlay-alias-type");
+    fs::write(
+        root.join("present.rs"),
+        "type T = OverlayReader;\nfn go(p: &Path) { T::new(p, std::time::Duration::from_secs(5)); }\n",
+    )
+    .unwrap();
+    assert_hit(&root, "OverlayReader");
+}
+
+#[test]
+fn planted_overlay_reader_in_main_is_rejected() {
+    let root = scratch("overlay-main");
+    fs::write(
+        root.join("main.rs"),
+        "fn go() { let _ = crate::overlay_reader::OverlayReader::open(std::time::Duration::from_secs(5)); }\n",
+    )
+    .unwrap();
+    assert_hit(&root, "OverlayReader");
+}
+
+#[test]
 fn planted_open_request_renamed_is_rejected() {
     let root = scratch("open-request-alias");
     fs::write(
@@ -1475,15 +1556,24 @@ fn writer_source_passes_s11_and_the_file_set_is_non_empty() {
         "PUBLIC_SURFACE drifted\nmissing {missing:?}\nextra {extra:?}"
     );
     let mut saw_constant = false;
+    let mut saw_overlay_constant = false;
     for rel in &rels {
         let text = fs::read_to_string(src.join(rel)).expect("read writer source");
-        if strip_comments(&text).contains("llama_core::wire::SNAPSHOT_PATH") {
+        let code = strip_comments(&text);
+        if code.contains("llama_core::wire::SNAPSHOT_PATH") {
             saw_constant = true;
+        }
+        if code.contains("llama_core::framefile::KRAKEN_OVERLAY_PATH") {
+            saw_overlay_constant = true;
         }
     }
     assert!(
         saw_constant,
         "the snapshot path must appear as llama_core::wire::SNAPSHOT_PATH"
+    );
+    assert!(
+        saw_overlay_constant,
+        "the overlay path must appear as llama_core::framefile::KRAKEN_OVERLAY_PATH"
     );
 }
 
@@ -1913,6 +2003,7 @@ fn scan_tree(root: &Path, fence: &Fence) -> Vec<String> {
             hits.extend(fn_pointer_field_hits(rel, &code));
             hits.extend(open_request_hits(rel, &code));
             hits.extend(snapshot_new_hits(rel, &code));
+            hits.extend(overlay_reader_hits(rel, &code));
             hits.extend(hid_open_hits(rel, &code));
             hits.extend(state_dir_writable_hits(rel, &code));
             hits.extend(cooling_guard_new_hits(rel, &code));
@@ -3102,6 +3193,12 @@ fn literal_hits(rel: &str, code: &str, src_root: &Path, crate_root: &Path) -> Ve
         if literal.value.contains("snapshot.json") {
             hits.push(format!("{rel}: snapshot.json literal"));
         }
+        if literal.value.contains("kraken.rgb") {
+            hits.push(format!("{rel}: kraken.rgb literal"));
+        }
+        if literal.value.contains("/run/llama-bored-overlay") {
+            hits.push(format!("{rel}: /run/llama-bored-overlay literal"));
+        }
         if !path_has_parent(&literal.value) {
             continue;
         }
@@ -3988,6 +4085,23 @@ fn snapshot_new_hits(rel: &str, code: &str) -> Vec<String> {
     }
     if has_ident(code, "SnapshotReader") {
         vec![format!("{rel}: SnapshotReader")]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `OverlayReader` is only named in its definition file and in `service.rs`
+/// (`open` reads the overlay constant). `main.rs` does not name it.
+fn overlay_reader_hits(rel: &str, code: &str) -> Vec<String> {
+    if rel == "overlay_reader.rs"
+        || rel == "service.rs"
+        || rel.ends_with("/overlay_reader.rs")
+        || rel.ends_with("/service.rs")
+    {
+        return Vec::new();
+    }
+    if has_ident(code, "OverlayReader") {
+        vec![format!("{rel}: OverlayReader")]
     } else {
         Vec::new()
     }

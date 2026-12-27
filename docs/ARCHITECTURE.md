@@ -11,12 +11,12 @@ listens on the network opens no device.
 | Binary | Runs as | Reads | Writes | Network |
 |---|---|---|---|---|
 | `llama-watch` | system unit, user `llama-watch` | `/proc`, hwmon (incl. an opt-in Super-I/O fan chip), NVML, llama-swap on loopback | `/run/llama-watch/snapshot.json` (10 Hz), tty11 | Loopback client only (`IPAddressAllow=localhost`) |
-| `kraken-lcd` | system unit, user `kraken-lcd` | The snapshot; the cooler's own sysfs (guard) | The Kraken LCD (hidraw + usbfs bulk), `/var/lib/kraken-lcd/halted` | **None** (`PrivateNetwork=yes`) |
+| `kraken-lcd` | system unit, user `kraken-lcd` (groups `llama-watch`, `llama-overlay`) | The snapshot; the cooler's own sysfs (guard); optional read-only `/run/llama-bored-overlay/kraken.rgb` (disabled by default) | The Kraken LCD (hidraw + usbfs bulk), `/var/lib/kraken-lcd/halted` | **None** (`PrivateNetwork=yes`) |
 | `llama-light` | system unit, user `llama-light` | The snapshot; `light.toml`; the Aura node's sysfs ids | The Aura controller's and the keyboard lighting interface's hidraw nodes (colour only) | **None** (`PrivateNetwork=yes`) |
 | `llama-metrics` | system unit, user `llama-metrics` | The snapshot; `metrics.toml` | HTTP responses | **Listens** on TCP 19477 for a CIDR allowlist; dials nothing |
 | `llama-view` | any user in group `llama-view` | `/dev/vcsa11` | Its own terminal | None |
 | `llama-cast` | system unit, user `llama-cast` (group `llama-view`) | `/dev/vcsa11`, the console font, `cast.toml` | An H.264 MPEG-TS stream from one `ffmpeg` per viewer | **Listens** on a TCP port and UDP 1900 (SSDP) for a CIDR allowlist; dials nothing |
-| `llama-screen` | system unit, user `llama-screen` (groups `llama-view`, `llama-watch`) | The snapshot and `dash.json`, `screen.toml`, DRM state | `/run/llama-screen/frame.rgb`, a DRM/KMS dumb buffer | **None** (`PrivateNetwork=yes`) |
+| `llama-screen` | system unit, user `llama-screen` (groups `llama-view`, `llama-watch`, `video`, `llama-overlay`) | The snapshot and `dash.json`, `screen.toml`, DRM state, optional read-only `/run/llama-bored-overlay/screen.rgb` (disabled by default) | `/run/llama-screen/frame.rgb`, a DRM/KMS dumb buffer | **None** (`PrivateNetwork=yes`) |
 
 **Only `llama-metrics` and `llama-cast` listen (S16, S18).** No other crate
 may name a listening socket, a datagram socket or `bind`; the exporter has

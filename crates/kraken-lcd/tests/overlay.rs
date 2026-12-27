@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use kraken_lcd::config::{Config, ValidConfig};
+use kraken_lcd::device::proto::Cmd;
 use kraken_lcd::device::{FakeLcd, LcdSink, Record, SinkError};
 use kraken_lcd::log;
 use kraken_lcd::overlay_reader::OverlayReader;
@@ -221,6 +222,10 @@ impl SharedLcd {
                 _ => None,
             })
             .collect()
+    }
+
+    fn events(&self) -> Vec<Record> {
+        self.lock().records().to_vec()
     }
 }
 
@@ -468,5 +473,157 @@ fn change_mode_uploads_on_seq_change_skips_unchanged_and_falls_back() {
             .filter(|line| line.contains("overlay: external frame unavailable; built-in dial"))
             .count(),
         1
+    );
+}
+
+struct WatchDownSampler {
+    overlay_path: PathBuf,
+    tick: u32,
+    down_start: u32,
+    down_end: u32,
+}
+
+impl Sampler for WatchDownSampler {
+    fn sample(&mut self, mono: Instant, wall: SystemTime) -> Snapshot {
+        let wall_ms = wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        // Keep the exact same overlay (seq = 1, seed = 100) fresh on every tick.
+        write_overlay(&self.overlay_path, 1, wall_ms, 100);
+        let mut s = snap(mono, wall);
+        if self.tick >= self.down_start && self.tick < self.down_end {
+            s.ai = AiState::NoData;
+        }
+        self.tick += 1;
+        s
+    }
+}
+
+#[test]
+fn watch_down_restore_and_recovery_reuploads_unchanged_overlay_in_stream_mode() {
+    let scratch = Scratch::new("watch-down-stream");
+    let path = scratch.0.join("config.toml");
+    std::fs::write(
+        &path,
+        "[writer]\ntick_s = 0.5\n[snapshot]\nwatch_down_stock_after_s = 5\nwatch_down_restore_min_s = 60\n[upload]\nmode = \"stream\"\nstream_fps = 10\nmin_interval_s = 10\nfail_limit = 3\n[overlay]\nenabled = true\nstale_after_s = 5.0\n",
+    )
+    .expect("config");
+    let cfg = Config::load_validated(&path).expect("valid config");
+    let overlay_path = scratch.0.join("kraken.rgb");
+    let mut clock = FakeClock::new();
+    let lcd = SharedLcd::new();
+    let (mut log, _) = capture();
+    let mut assets = kraken_lcd::render::Assets::load().expect("assets");
+    let reader = OverlayReader::new(&overlay_path, Duration::from_secs(5));
+    let sink = lcd.clone();
+    let exit = service::run_loop_with_overlay(
+        LoopInput {
+            config: &cfg,
+            // 10 fps = 100 ms/tick: ticks 0..5 fresh, 5..70 down (6.5 s > 5 s), 70..80 recovered.
+            sampler: WatchDownSampler {
+                overlay_path: overlay_path.clone(),
+                tick: 0,
+                down_start: 5,
+                down_end: 70,
+            },
+            clock: &mut clock,
+            notify: &mut Quiet,
+            stop: After::ticks(80),
+            log: &mut log,
+            open: move || Ok(sink.clone()),
+            assets: &mut assets,
+            latch_at_start: false,
+            halt: service::NoHaltWatch,
+        },
+        reader,
+    );
+    assert_eq!(exit, LoopExit::Stopped);
+    let events = lcd.events();
+    let expected = expected_packed(100);
+    let show_liquid_pos = events
+        .iter()
+        .position(|r| matches!(r, Record::Cmd(Cmd::ShowLiquid)))
+        .expect("watch-down triggered ShowLiquid");
+    let bulk_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| match r {
+            Record::Bulk(bytes) if bytes == &expected => Some(idx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bulk_positions.len(),
+        2,
+        "expected overlay upload before watch-down and re-upload on recovery, got {bulk_positions:?}"
+    );
+    assert!(
+        bulk_positions[0] < show_liquid_pos && show_liquid_pos < bulk_positions[1],
+        "expected bulk -> ShowLiquid -> bulk, got bulks={bulk_positions:?}, show_liquid={show_liquid_pos}"
+    );
+}
+
+#[test]
+fn watch_down_restore_and_recovery_reuploads_unchanged_overlay_in_change_mode() {
+    let scratch = Scratch::new("watch-down-change");
+    let path = scratch.0.join("config.toml");
+    std::fs::write(
+        &path,
+        "[writer]\ntick_s = 2.0\n[snapshot]\nwatch_down_stock_after_s = 5\nwatch_down_restore_min_s = 60\n[upload]\nmode = \"change\"\nmin_interval_s = 10\nfail_limit = 3\n[overlay]\nenabled = true\nstale_after_s = 5.0\n",
+    )
+    .expect("config");
+    let cfg = Config::load_validated(&path).expect("valid config");
+    let overlay_path = scratch.0.join("kraken.rgb");
+    let mut clock = FakeClock::new();
+    let lcd = SharedLcd::new();
+    let (mut log, _) = capture();
+    let mut assets = kraken_lcd::render::Assets::load().expect("assets");
+    let reader = OverlayReader::new(&overlay_path, Duration::from_secs(5));
+    let sink = lcd.clone();
+    let exit = service::run_loop_with_overlay(
+        LoopInput {
+            config: &cfg,
+            // tick_s = 2 s: ticks 0..2 fresh (upload at t=0), 2..14 down (t=4..26s,
+            // ShowLiquid at t=10s), 14..24 recovered (t=28..46s, re-upload at t=28s).
+            sampler: WatchDownSampler {
+                overlay_path: overlay_path.clone(),
+                tick: 0,
+                down_start: 2,
+                down_end: 14,
+            },
+            clock: &mut clock,
+            notify: &mut Quiet,
+            stop: After::ticks(24),
+            log: &mut log,
+            open: move || Ok(sink.clone()),
+            assets: &mut assets,
+            latch_at_start: false,
+            halt: service::NoHaltWatch,
+        },
+        reader,
+    );
+    assert_eq!(exit, LoopExit::Stopped);
+    let events = lcd.events();
+    let expected = expected_packed(100);
+    let show_liquid_pos = events
+        .iter()
+        .position(|r| matches!(r, Record::Cmd(Cmd::ShowLiquid)))
+        .expect("watch-down triggered ShowLiquid");
+    let bulk_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| match r {
+            Record::Bulk(bytes) if bytes == &expected => Some(idx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bulk_positions.len(),
+        2,
+        "expected overlay upload before watch-down and single re-upload on recovery, got {bulk_positions:?}"
+    );
+    assert!(
+        bulk_positions[0] < show_liquid_pos && show_liquid_pos < bulk_positions[1],
+        "expected bulk -> ShowLiquid -> bulk, got bulks={bulk_positions:?}, show_liquid={show_liquid_pos}"
     );
 }

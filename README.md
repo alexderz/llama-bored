@@ -358,9 +358,12 @@ screens lose no RECENT row to it):
   lag the scheduler by up to 40 decode steps. `token_usage` is no longer
   read: it is the fullest of the attention, sliding-window and Mamba
   pools; without the token gauges the fill is `full_token_usage`.
-- **Strata**: capacity is `context` × `batch_slots` (1 when absent); in
-  use is the sum over `live.slots` of each idle slot's `held_tokens` and
-  each busy slot's prompt plus generated tokens.
+- **Strata**: capacity is `kv.total_tokens` (else `context` × `batch_slots`,
+  1 when absent); in use is `kv.used_tokens` (else the sum over `live.slots`
+  of each idle slot's `held_tokens` and each busy slot's prompt plus
+  generated tokens). `strata_telemetry.v1` servers also report
+  `kv.utilization_pct` (used as the fill ratio when present) and rolling
+  `kv.prefix_hit_pct`.
 
 `≈` is in the bundled fonts and in eurlatgr.
 
@@ -555,10 +558,10 @@ Per model (labels `model`, `engine`):
 | `llamabored_model_inter_token_latency_seconds` | summary | vLLM, SGLang |
 | `llamabored_model_request_duration_seconds` | summary | vLLM, SGLang (e2e histograms); others from activity row durations |
 | `llamabored_model_spec_draft_tokens_total`, `…_spec_accepted_tokens_total` | counter | vLLM, Strata, tqLLM (`drafted`, `accepted`), llama.cpp (activity draft fields) |
-| `llamabored_model_spec_drafts_total` | counter | vLLM (the others count no draft rounds) |
+| `llamabored_model_spec_drafts_total` | counter | vLLM, Strata (`strata_telemetry.v1` `totals.draft_rounds`; legacy Strata and other engines count no draft rounds) |
 | `llamabored_model_preemptions_total`, `llamabored_model_sleeping` | counter, gauge | vLLM |
 | `llamabored_model_kv_block_size_tokens`, `llamabored_model_prefix_caching` | gauge | vLLM `cache_config_info` |
-| `llamabored_model_expert_cache_hit_ratio`, `…_pcie_share_ratio` | gauge | Strata: the newest finished request's `hit_rate`, `pcie_share` |
+| `llamabored_model_expert_cache_hit_ratio`, `…_pcie_share_ratio` | gauge | Strata: `moe.vram_hit_pct` (`strata_telemetry.v1`) else the newest finished request's `hit_rate`, and `pcie_share` |
 | `llamabored_slot_context_used_tokens` | gauge | llama.cpp; labels `model`, `engine`, `slot` |
 | `llamabored_slot_context_resets_total{reason}` | counter | llama.cpp; labels `model`, `engine`, `slot`; best-guess reason (compacted, new, evicted, unknown) |
 
@@ -638,7 +641,7 @@ by its launch command (or `[llama.backends]` in `watch.toml`):
 | llama.cpp `llama-server` and forks (ik_llama.cpp, PrismML) | Everything: tok/s, SLOTS with context fill and reset reasons, live IN/OUT text (needs `LLAMA_SERVER_SLOTS_DEBUG=1` on current llama-server; without it IN/OUT show the last finished exchange from llama-swap captures, #66), the tuning line |
 | SGLang | tok/s, running and queued requests, KV fill and cache hit rate from `sglang:*` metrics (start it with `--enable-metrics`); tuning line from its flags; IN/OUT from llama-swap captures |
 | vLLM | The same from `vllm:*` metrics, plus speculative-decoding acceptance (`spec 78 %`, also on the LCD), mean TTFT, inter-token and request latency, preemptions, and the KV dtype, block size and prefix caching from `cache_config_info`; IN/OUT from llama-swap captures |
-| Strata (`serve/server.py --engine strata`, or recognised by its JSON `/metrics`) | From its JSON `/metrics`: tok/s, running and queued requests (one at a time), its settings in SETUP (context, KV, expert cache, spec depth, serving knobs), speculative acceptance, window prefill and decode tok/s, expert cache hit rate and PCIe share, and its live phase (`writing a tool call: write`, tty11 only, never exported); numbers and short tokens only, at most 1 MiB, `history` never read; no KV fill or cache hit rate; IN/OUT from llama-swap captures. Started with `--api-key`, it falls back to llama-swap's request log (llama-bored keeps no keys) |
+| Strata (`serve/server.py --engine strata`, or recognised by its JSON `/metrics`) | From its JSON `/metrics`: tok/s, running and queued requests (one at a time, or `active_batch_size` / parallel slots), its settings in SETUP (context, KV, expert cache, spec depth, serving knobs), speculative acceptance (and `totals.draft_rounds` on `strata_telemetry.v1`), window prefill and decode tok/s, KV utilization and recent prefix cache hit rate (`kv.utilization_pct`, `kv.prefix_hit_pct`, `kv.used_tokens`/`total_tokens` on `strata_telemetry.v1`, falling back to slot estimation on legacy payloads), expert cache hit rate (`moe.vram_hit_pct` or newest request `hit_rate`) and PCIe share, and its live phase (`writing a tool call: write`, tty11 only, never exported); numbers and short tokens only, at most 1 MiB, `history` never read; IN/OUT from llama-swap captures. Started with `--api-key`, it falls back to llama-swap's request log (llama-bored keeps no keys) |
 | tqLLM (`tqserve`, `--entrypoint tqserve`, a `tqllm…` image, or recognised by its monitor snapshot, #180) | From `/api/monitor/v1/snapshot`: tok/s as the running requests' own rates, running and queued requests and the slot count, prompt, cached, output and speculative counters per request, window prefill and decode tok/s, an in-flight RECENT row per request, SLOTS lines with each request's context; `fit` from `/health` in SETUP; no KV gauge and no `/slots`; IN/OUT from llama-swap captures. See **tqLLM** below |
 | Any other OpenAI-compatible server (TabbyAPI, ...) | Token counts from llama-swap's request log; GPU, CPU and activity as always |
 
