@@ -24,6 +24,12 @@ fn empty_config_uses_safe_defaults() {
     assert_eq!(cfg.dash_path, PathBuf::from("/run/llama-watch/dash.json"));
     assert_eq!(cfg.led_feed_label, "THERMAL");
     assert_eq!(cfg.drm_card, None);
+    assert!(!cfg.overlay_enabled, "overlay is opt-in");
+    assert_eq!(
+        cfg.overlay_frame_path,
+        PathBuf::from("/run/llama-bored-overlay/screen.rgb")
+    );
+    assert_eq!(cfg.overlay_stale_after_s, 5.0);
 }
 
 #[test]
@@ -34,6 +40,42 @@ fn shipped_example_config_parses() {
     assert!(cfg.write_frame);
     assert_eq!(cfg.frame_path, PathBuf::from("/run/llama-screen/frame.rgb"));
     assert_eq!(cfg.led_feed_label, "THERMAL");
+    assert!(!cfg.overlay_enabled);
+}
+
+#[test]
+fn overlay_fields_validate() {
+    let cfg = Config::from_toml(
+        "overlay_enabled = true\n\
+         overlay_frame_path = \"/run/llama-bored-overlay/custom.rgb\"\n\
+         overlay_stale_after_s = 12.5\n",
+    )
+    .expect("valid overlay config");
+    assert!(cfg.overlay_enabled);
+    assert_eq!(
+        cfg.overlay_frame_path,
+        PathBuf::from("/run/llama-bored-overlay/custom.rgb")
+    );
+    assert_eq!(cfg.overlay_stale_after_s, 12.5);
+
+    assert!(matches!(
+        Config::from_toml("overlay_stale_after_s = 0.49"),
+        Err(ConfigError::OverlayStaleAfter)
+    ));
+    assert!(matches!(
+        Config::from_toml("overlay_stale_after_s = 60.1"),
+        Err(ConfigError::OverlayStaleAfter)
+    ));
+    assert!(matches!(
+        Config::from_toml("overlay_stale_after_s = nan"),
+        Err(ConfigError::OverlayStaleAfter)
+    ));
+    assert!(matches!(
+        Config::from_toml("overlay_frame_path = \"relative/screen.rgb\""),
+        Err(ConfigError::Path)
+    ));
+    assert!(Config::from_toml("overlay_stale_after_s = 0.5").is_ok());
+    assert!(Config::from_toml("overlay_stale_after_s = 60.0").is_ok());
 }
 
 #[test]

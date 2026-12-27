@@ -16,6 +16,7 @@ use crate::device::{
 };
 use crate::history::History;
 use crate::log::{self, Priority};
+use crate::overlay_reader::{OverlayFrame, OverlayReader};
 use crate::policy::{Decision, Policy};
 use crate::present::{View, present};
 use crate::render::{self, AssetError, Assets};
@@ -455,7 +456,27 @@ enum Phase {
 
 /// Main loop. `READY=1` is sent here; start-up checks happen before the call.
 pub fn run_loop<S, Samp, Clk, Ntf, Stp, Lg, Op, Halt>(
+    input: LoopInput<'_, Samp, Clk, Ntf, Stp, Lg, Op, Halt>,
+) -> LoopExit
+where
+    S: LcdSink,
+    Samp: Sampler,
+    Clk: Clock,
+    Ntf: Notifier,
+    Stp: Stop,
+    Lg: log::Sink,
+    Op: FnMut() -> Result<S, SinkError>,
+    Halt: HaltWatch,
+{
+    let stale_after = Duration::from_secs_f64(input.config.overlay.stale_after_s);
+    run_loop_with_overlay(input, OverlayReader::open(stale_after))
+}
+
+/// Main loop with an injected overlay reader. Production uses [`run_loop`],
+/// which reads the compile-time overlay path; tests pass a scratch path.
+pub fn run_loop_with_overlay<S, Samp, Clk, Ntf, Stp, Lg, Op, Halt>(
     mut input: LoopInput<'_, Samp, Clk, Ntf, Stp, Lg, Op, Halt>,
+    mut overlay: OverlayReader,
 ) -> LoopExit
 where
     S: LcdSink,
@@ -502,6 +523,8 @@ where
             Phase::Opening
         },
         pump_clear: PumpClear::Idle,
+        overlay_seq: None,
+        overlay_active: false,
     };
     let mut prev_view: Option<View> = None;
     let stock_after = Duration::from_secs(input.config.snapshot.watch_down_stock_after_s);
@@ -521,6 +544,23 @@ where
         let tick_start = input.clock.mono();
         let wall = input.clock.wall();
         let snap = input.sampler.sample(tick_start, wall);
+        let overlay_frame = if input.config.overlay.enabled {
+            overlay.read(system_time_ms(wall))
+        } else {
+            None
+        };
+        let overlay_active_now = overlay_frame.is_some();
+        if overlay_active_now != state.overlay_active {
+            state.overlay_active = overlay_active_now;
+            info(
+                &mut input.log,
+                if overlay_active_now {
+                    "overlay: external frame active"
+                } else {
+                    "overlay: external frame unavailable; built-in dial"
+                },
+            );
+        }
 
         if matches!(
             state.phase,
@@ -591,11 +631,16 @@ where
                 restore_min,
             );
         }
-        let display = input.config.display;
         let outcome = match opened {
             TickDev::Exit(exit) => TickDev::Exit(exit),
             TickDev::Continue if matches!(state.phase, Phase::Ours) => ours_tick(
-                &mut input, &mut state, &view, tick_start, fail_limit, &display, streaming,
+                &mut input,
+                &mut state,
+                &view,
+                tick_start,
+                fail_limit,
+                streaming,
+                overlay_frame.as_ref(),
             ),
             TickDev::Continue => TickDev::Continue,
         };
@@ -698,6 +743,16 @@ struct LoopState<S> {
     phase: Phase,
     /// Pump-latch auto-clear for the current halted episode.
     pump_clear: PumpClear,
+    /// Last external overlay sequence uploaded in change mode.
+    overlay_seq: Option<u32>,
+    /// Whether the current tick accepted an external overlay frame.
+    overlay_active: bool,
+}
+
+/// Wall clock in milliseconds since the Unix epoch, or 0 before it.
+fn system_time_ms(wall: SystemTime) -> u64 {
+    wall.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn note_operation<S>(state: &mut LoopState<S>, now: Instant) {
@@ -720,6 +775,7 @@ where
             lcd.needs_reupload();
             state.policy.reset_on_open();
             state.last_pixels = None;
+            state.overlay_seq = None;
             state.stream_slot = 0;
             state.guard_at = None;
             state.stream_retry = None;
@@ -790,6 +846,7 @@ fn stream_frame<S, Samp, Clk, Ntf, Stp, Lg, Op, Halt>(
     now: Instant,
     fail_limit: u32,
     display: &crate::config::DisplayCfg,
+    overlay: Option<&OverlayFrame>,
 ) -> TickDev
 where
     S: LcdSink,
@@ -804,7 +861,13 @@ where
     if state.stream_retry.is_some_and(|(at, _)| now < at) {
         return TickDev::Continue;
     }
-    let frame = render::render(view, display, input.assets);
+    let built_in = overlay
+        .is_none()
+        .then(|| render::render(view, display, input.assets));
+    let frame = match overlay {
+        Some(overlay) => &overlay.frame,
+        None => built_in.as_ref().expect("built-in frame"),
+    };
     if state.last_pixels.as_deref() == Some(frame.0.data()) {
         return TickDev::Continue;
     }
@@ -814,7 +877,7 @@ where
     let shown = state
         .sink
         .as_mut()
-        .map(|lcd| lcd.show_slot(slot, &frame))
+        .map(|lcd| lcd.show_slot(slot, frame))
         .unwrap_or(Err(SinkError::DeviceUnavailable));
     match shown {
         Ok(()) => {
@@ -951,8 +1014,8 @@ fn ours_tick<S, Samp, Clk, Ntf, Stp, Lg, Op, Halt>(
     view: &View,
     now: Instant,
     fail_limit: u32,
-    display: &crate::config::DisplayCfg,
     streaming: bool,
+    overlay: Option<&OverlayFrame>,
 ) -> TickDev
 where
     S: LcdSink,
@@ -962,57 +1025,84 @@ where
         state.phase = Phase::Opening;
         return TickDev::Continue;
     }
+    let display = input.config.display;
     if streaming {
-        if let TickDev::Exit(exit) = stream_frame(input, state, view, now, fail_limit, display) {
+        if let TickDev::Exit(exit) =
+            stream_frame(input, state, view, now, fail_limit, &display, overlay)
+        {
             return TickDev::Exit(exit);
         }
-    } else if !state.watch.suppressed && state.policy.decide(view, now) == Decision::Upload {
-        let frame = render::render(view, display, input.assets);
-        state.policy.mark_attempted(now);
-        note_operation(state, now);
-        let shown = state
-            .sink
-            .as_mut()
-            .map(|lcd| lcd.show(&frame))
-            .unwrap_or(Err(SinkError::DeviceUnavailable));
-        match shown {
-            Ok(()) => {
-                state.policy.mark_uploaded(view, now);
-                state.fail_streak = 0;
-            }
-            Err(SinkError::UploadFailed(_)) => {
-                if let TickDev::Exit(exit) = count_upload_fail(state, &mut input.log, fail_limit) {
-                    return TickDev::Exit(exit);
+    } else {
+        let overlay_changed = match overlay {
+            Some(overlay) => state.overlay_seq != Some(overlay.seq),
+            None => state.overlay_seq.is_some(),
+        };
+        let upload = if overlay_changed {
+            state.policy.allows_attempt(now)
+        } else if overlay.is_some() {
+            false
+        } else {
+            state.policy.decide(view, now) == Decision::Upload
+        };
+        if !state.watch.suppressed && upload {
+            let built_in = overlay
+                .is_none()
+                .then(|| render::render(view, &display, input.assets));
+            let frame = match overlay {
+                Some(overlay) => &overlay.frame,
+                None => built_in.as_ref().expect("built-in frame"),
+            };
+            state.policy.mark_attempted(now);
+            note_operation(state, now);
+            let shown = state
+                .sink
+                .as_mut()
+                .map(|lcd| lcd.show(frame))
+                .unwrap_or(Err(SinkError::DeviceUnavailable));
+            match shown {
+                Ok(()) => {
+                    state.policy.mark_uploaded(view, now);
+                    state.overlay_seq = overlay.map(|overlay| overlay.seq);
+                    state.fail_streak = 0;
                 }
-            }
-            Err(SinkError::TransferAborted) => {
-                if let TickDev::Exit(exit) = count_upload_fail(state, &mut input.log, fail_limit) {
-                    return TickDev::Exit(exit);
+                Err(SinkError::UploadFailed(_)) => {
+                    if let TickDev::Exit(exit) =
+                        count_upload_fail(state, &mut input.log, fail_limit)
+                    {
+                        return TickDev::Exit(exit);
+                    }
                 }
-                detach_unavailable(state, &mut input.log, now);
-                return TickDev::Continue;
-            }
-            Err(SinkError::DeviceUnavailable) => {
-                detach_unavailable(state, &mut input.log, now);
-                return TickDev::Continue;
-            }
-            Err(SinkError::Halted) => {
-                enter_halt(state, &mut input.log);
-                return TickDev::Continue;
-            }
-            Err(SinkError::Fence) => {
-                crit(&mut input.log, "command fence");
-                return TickDev::Exit(LoopExit::Fence);
-            }
-            Err(SinkError::Fatal(reason)) => {
-                crit(&mut input.log, &format!("fatal: {reason}"));
-                return TickDev::Exit(LoopExit::Fatal);
-            }
-            Err(SinkError::DeviceInBootloader) => {
-                crit(&mut input.log, "device is in the bootloader; collect only");
-                state.sink = None;
-                state.phase = Phase::Bootloader;
-                return TickDev::Continue;
+                Err(SinkError::TransferAborted) => {
+                    if let TickDev::Exit(exit) =
+                        count_upload_fail(state, &mut input.log, fail_limit)
+                    {
+                        return TickDev::Exit(exit);
+                    }
+                    detach_unavailable(state, &mut input.log, now);
+                    return TickDev::Continue;
+                }
+                Err(SinkError::DeviceUnavailable) => {
+                    detach_unavailable(state, &mut input.log, now);
+                    return TickDev::Continue;
+                }
+                Err(SinkError::Halted) => {
+                    enter_halt(state, &mut input.log);
+                    return TickDev::Continue;
+                }
+                Err(SinkError::Fence) => {
+                    crit(&mut input.log, "command fence");
+                    return TickDev::Exit(LoopExit::Fence);
+                }
+                Err(SinkError::Fatal(reason)) => {
+                    crit(&mut input.log, &format!("fatal: {reason}"));
+                    return TickDev::Exit(LoopExit::Fatal);
+                }
+                Err(SinkError::DeviceInBootloader) => {
+                    crit(&mut input.log, "device is in the bootloader; collect only");
+                    state.sink = None;
+                    state.phase = Phase::Bootloader;
+                    return TickDev::Continue;
+                }
             }
         }
     }

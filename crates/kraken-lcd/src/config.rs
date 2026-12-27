@@ -244,6 +244,12 @@ pub enum InvalidConfig {
         /// Offending angle.
         rotate_deg: u16,
     },
+    /// `overlay.stale_after_s` is not finite or is outside 0.5..=60.0.
+    #[error("overlay.stale_after_s {stale_after_s} is outside 0.5..=60.0")]
+    OverlayStaleAfter {
+        /// Offending age.
+        stale_after_s: f64,
+    },
 }
 
 /// `[writer]`.
@@ -393,6 +399,18 @@ pub struct DisplayCfg {
     pub rotate_deg: u16,
 }
 
+/// `[overlay]`. Opt-in external 320x320 frame override.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Overlay {
+    /// Use a fresh external frame when present.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Age at which an external frame stops being fresh.
+    #[serde(default = "defaults::overlay_stale_after_s")]
+    pub stale_after_s: f64,
+}
+
 /// Parsed writer configuration, not yet checked by [`Config::validate`].
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,6 +436,9 @@ pub struct Config {
     /// Variant and rotation.
     #[serde(default)]
     pub display: DisplayCfg,
+    /// Optional external frame overlay.
+    #[serde(default)]
+    pub overlay: Overlay,
 }
 
 impl<'de> Deserialize<'de> for Tier {
@@ -615,6 +636,9 @@ mod defaults {
     pub(super) fn rotate_deg() -> u16 {
         0
     }
+    pub(super) fn overlay_stale_after_s() -> f64 {
+        5.0
+    }
 }
 
 impl Default for Writer {
@@ -682,6 +706,15 @@ impl Default for DisplayCfg {
         Self {
             variant: Variant::A1,
             rotate_deg: defaults::rotate_deg(),
+        }
+    }
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stale_after_s: defaults::overlay_stale_after_s(),
         }
     }
 }
@@ -793,6 +826,12 @@ impl Config {
         let rotate_deg = self.display.rotate_deg;
         if !matches!(rotate_deg, 0 | 90 | 180 | 270) {
             return Err(InvalidConfig::RotateDeg { rotate_deg });
+        }
+        let overlay_stale_after_s = self.overlay.stale_after_s;
+        if !overlay_stale_after_s.is_finite() || !(0.5..=60.0).contains(&overlay_stale_after_s) {
+            return Err(InvalidConfig::OverlayStaleAfter {
+                stale_after_s: overlay_stale_after_s,
+            });
         }
         Ok(())
     }

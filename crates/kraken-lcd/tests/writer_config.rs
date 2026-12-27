@@ -267,6 +267,7 @@ enum Rule {
     FillMinCoverage,
     HysteresisStep,
     RotateDeg,
+    OverlayStaleAfter,
 }
 
 fn rule_of(result: Result<(), InvalidConfig>) -> Rule {
@@ -294,6 +295,7 @@ fn rule_of(result: Result<(), InvalidConfig>) -> Rule {
         Err(InvalidConfig::FillMinCoverage { .. }) => Rule::FillMinCoverage,
         Err(InvalidConfig::HysteresisStep { .. }) => Rule::HysteresisStep,
         Err(InvalidConfig::RotateDeg { .. }) => Rule::RotateDeg,
+        Err(InvalidConfig::OverlayStaleAfter { .. }) => Rule::OverlayStaleAfter,
     }
 }
 
@@ -709,6 +711,31 @@ fn cases() -> &'static [Case] {
             mutate: |cfg| cfg.display.rotate_deg = 360,
             expect: Rule::RotateDeg,
         },
+        Case {
+            name: "overlay stale_after_s 0.5",
+            mutate: |cfg| cfg.overlay.stale_after_s = 0.5,
+            expect: Rule::Ok,
+        },
+        Case {
+            name: "overlay stale_after_s 60",
+            mutate: |cfg| cfg.overlay.stale_after_s = 60.0,
+            expect: Rule::Ok,
+        },
+        Case {
+            name: "overlay stale_after_s below floor",
+            mutate: |cfg| cfg.overlay.stale_after_s = 0.4,
+            expect: Rule::OverlayStaleAfter,
+        },
+        Case {
+            name: "overlay stale_after_s above ceiling",
+            mutate: |cfg| cfg.overlay.stale_after_s = 60.1,
+            expect: Rule::OverlayStaleAfter,
+        },
+        Case {
+            name: "overlay stale_after_s nan",
+            mutate: |cfg| cfg.overlay.stale_after_s = f64::NAN,
+            expect: Rule::OverlayStaleAfter,
+        },
     ]
 }
 
@@ -727,4 +754,45 @@ fn validate_accepts_one_and_rejects_one_per_rule() {
         }
     }
     assert!(missed.is_empty(), "\n{}", missed.join("\n"));
+}
+
+#[test]
+fn overlay_section_defaults_off_and_keeps_old_configs_identical() {
+    let without = Config::from_toml("[writer]\ntick_s = 0.5\n").expect("old config");
+    assert!(!without.overlay.enabled);
+    assert_eq!(without.overlay.stale_after_s, 5.0);
+    assert_eq!(without, {
+        let mut expected = Config::default();
+        expected.writer.tick_s = 0.5;
+        expected
+    });
+    assert!(without.validate().is_ok());
+
+    let enabled = Config::from_toml("[overlay]\nenabled = true\nstale_after_s = 12.5\n")
+        .expect("overlay config");
+    assert!(enabled.overlay.enabled);
+    assert_eq!(enabled.overlay.stale_after_s, 12.5);
+    assert!(enabled.validate().is_ok());
+}
+
+#[test]
+fn overlay_stale_after_s_is_bounded() {
+    for text in [
+        "[overlay]\nstale_after_s = 0.49\n",
+        "[overlay]\nstale_after_s = 60.1\n",
+        "[overlay]\nstale_after_s = nan\n",
+    ] {
+        let cfg = Config::from_toml(text).expect("parses");
+        assert!(matches!(
+            cfg.validate(),
+            Err(InvalidConfig::OverlayStaleAfter { .. })
+        ));
+    }
+    for value in ["0.5", "60.0", "5.0"] {
+        let cfg =
+            Config::from_toml(&format!("[overlay]\nstale_after_s = {value}\n")).expect("parses");
+        assert!(cfg.validate().is_ok(), "{value}");
+    }
+    // A path key in [overlay] is rejected at parse time.
+    assert!(Config::from_toml("[overlay]\npath = \"/run/x\"\n").is_err());
 }

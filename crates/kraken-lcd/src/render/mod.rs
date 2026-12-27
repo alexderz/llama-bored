@@ -136,6 +136,21 @@ impl Frame {
             None => unreachable!("FRAME_W and FRAME_H are non-zero"),
         }
     }
+
+    /// Build a frame from an opaque 320x320 RGB24 payload and apply the
+    /// circular disc mask.
+    #[must_use]
+    pub fn from_rgb24(rgb: &[u8]) -> Option<Self> {
+        if rgb.len() != llama_core::framefile::KRAKEN_PAYLOAD_BYTES {
+            return None;
+        }
+        let mut frame = Self::new();
+        for (pixel, chunk) in frame.0.pixels_mut().iter_mut().zip(rgb.as_chunks::<3>().0) {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(chunk[0], chunk[1], chunk[2], 255)?;
+        }
+        apply_disc_mask(&mut frame.0);
+        Some(frame)
+    }
 }
 
 impl Default for Frame {

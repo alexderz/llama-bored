@@ -6,6 +6,60 @@ All notable changes to llama-bored. Versions follow
 
 ## Unreleased
 
+## 0.11.0 — 2026-12-26
+
+Opt-in external `LBFR0001` frame overlays for the 1080p dashboard and the
+320x320 LCD (with automatic fallback to the built-in renderers), plus additive
+`strata_telemetry.v1` metrics parsing in `llama-watch`.
+
+### Added
+
+- `llama-watch` `parse_strata` adds backward-compatible support for additive
+  `strata_telemetry.v1` JSON fields: `totals.draft_rounds` (speculative
+  verification rounds), `kv.used_tokens` / `kv.total_tokens` /
+  `kv.utilization_pct` / `kv.prefix_hit_pct`, `moe.vram_hit_pct` (`null` on
+  dense models), and `live.active_batch_size` / `live.decode_tok_s` /
+  `live.prefill_tok_s`. Missing, `null`, or out-of-range values fail closed to
+  legacy fallbacks or `None`.
+- `llama-core` `framefile` gains compile-time overlay path constants
+  (`/run/llama-bored-overlay/screen.rgb` and `kraken.rgb`), `decode_dims` for
+  expected dimensions, reserved-header validation, and an `is_fresh` timestamp
+  helper with a bounded future-skew allowance. `decode` stays 1920x1080
+  compatible.
+- `llama-screen` accepts optional `overlay_enabled`, `overlay_frame_path`
+  (default `/run/llama-bored-overlay/screen.rgb`) and `overlay_stale_after_s`
+  (default 5.0, range 0.5..=60.0). A fresh valid 1920x1080 overlay frame is
+  presented to DRM and published to `frame.rgb`; missing, stale, future-skewed
+  or invalid frames fall back to the built-in telemetry render.
+- `kraken-lcd` accepts an optional `[overlay]` table (`enabled = false`,
+  `stale_after_s = 5.0`). A fresh valid 320x320 frame at
+  `/run/llama-bored-overlay/kraken.rgb` replaces the built-in dial in both
+  change and stream modes, with the circular disc mask applied and the existing
+  upload pacing, dedup and safety gates unchanged. The overlay path is a
+  compile-time constant, not a config key.
+- Both readers open the parent directory with `O_DIRECTORY | O_NOFOLLOW` and
+  the frame with `openat(..., O_NOFOLLOW)`, then require a regular,
+  non-world-writable file of the exact expected size.
+- Packaging adds the `llama-overlay` group, lists it in the `llama-screen` and
+  `kraken-lcd` units, and grants both units read-only access to
+  `/run/llama-bored-overlay` (`ReadOnlyPaths=-/run/llama-bored-overlay`). The
+  example configs document the opt-in keys disabled by default.
+
+### Tests
+
+- `framefile` unit tests cover 1920x1080 and 320x320 decode, reserved flags,
+  wrong dimensions/length, freshness boundaries, stale timestamps and future
+  skew.
+- `llama-screen` config and overlay tests cover fresh reads, stale/future-skew
+  fallback, missing files, symlink and world-writable refusal, wrong sizes and
+  dimension checks.
+- `kraken-lcd` tests cover config defaults and bounds, fresh overlay override
+  in stream and change modes, disc masking, stale/missing/disabled fallback,
+  and hardened reader refusals.
+- `llama-watch` metrics tests cover active MoE and standalone dense
+  `strata_telemetry.v1` payloads alongside null, missing, and out-of-range
+  fail-closed behavior while keeping legacy Strata fixtures unchanged.
+
 ## 0.10.1 — 2026-12-07
 
 Pillar 3 is now TEMPS: every host temperature on one card, and the tok/J and

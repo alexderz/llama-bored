@@ -5,6 +5,7 @@ pub mod anim;
 pub mod config;
 pub mod device;
 pub mod history;
+pub mod overlay_reader;
 pub mod policy;
 pub mod present;
 pub mod render;

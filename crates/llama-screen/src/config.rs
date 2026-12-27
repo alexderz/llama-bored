@@ -28,6 +28,8 @@ pub enum ConfigError {
     Fps,
     #[error("path must be absolute and normalised")]
     Path,
+    #[error("overlay_stale_after_s must be finite and in 0.5..=60.0")]
+    OverlayStaleAfter,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +51,12 @@ struct Raw {
     dash_path: String,
     #[serde(default = "default_led_feed_label")]
     led_feed_label: String,
+    #[serde(default)]
+    overlay_enabled: bool,
+    #[serde(default = "default_overlay_frame_path")]
+    overlay_frame_path: String,
+    #[serde(default = "default_overlay_stale_after_s")]
+    overlay_stale_after_s: f64,
 }
 
 fn default_fps() -> u32 {
@@ -75,8 +83,16 @@ fn default_led_feed_label() -> String {
     "THERMAL".to_owned()
 }
 
+fn default_overlay_frame_path() -> String {
+    llama_core::framefile::SCREEN_OVERLAY_PATH.to_owned()
+}
+
+fn default_overlay_stale_after_s() -> f64 {
+    5.0
+}
+
 /// Validated `llama-screen` configuration.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub fps: u32,
     pub drm: bool,
@@ -86,6 +102,9 @@ pub struct Config {
     pub snapshot_path: PathBuf,
     pub dash_path: PathBuf,
     pub led_feed_label: String,
+    pub overlay_enabled: bool,
+    pub overlay_frame_path: PathBuf,
+    pub overlay_stale_after_s: f64,
 }
 
 impl Default for Config {
@@ -99,6 +118,9 @@ impl Default for Config {
             snapshot_path: PathBuf::from(llama_core::wire::SNAPSHOT_PATH),
             dash_path: PathBuf::from(llama_core::dash::DASH_PATH),
             led_feed_label: default_led_feed_label(),
+            overlay_enabled: false,
+            overlay_frame_path: PathBuf::from(llama_core::framefile::SCREEN_OVERLAY_PATH),
+            overlay_stale_after_s: default_overlay_stale_after_s(),
         }
     }
 }
@@ -138,6 +160,15 @@ impl Config {
                 .filter(|c| c.is_ascii() && !c.is_ascii_control())
                 .take(16)
                 .collect(),
+            overlay_enabled: raw.overlay_enabled,
+            overlay_frame_path: check_abs(&raw.overlay_frame_path)?,
+            overlay_stale_after_s: {
+                let stale = raw.overlay_stale_after_s;
+                if !stale.is_finite() || !(0.5..=60.0).contains(&stale) {
+                    return Err(ConfigError::OverlayStaleAfter);
+                }
+                stale
+            },
         })
     }
 

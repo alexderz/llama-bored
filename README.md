@@ -477,6 +477,22 @@ falls back to utilisation.
 - *Change* mode (default: upload only when a drawn value changes, at most once
   per `min_interval_s`) or opt-in *stream* mode (10 fps, animated gauge).
 
+**External frame overlay (opt-in)**
+
+- `llama-screen` and `kraken-lcd` can present a fresh external `LBFR0001` raw
+  frame when one is written under `/run/llama-bored-overlay`. The 1080p frame is
+  `screen.rgb` (1920x1080 RGB24) and the LCD frame is `kraken.rgb` (320x320
+  RGB24, circular mask applied by `kraken-lcd`). Both are disabled by default
+  (`overlay_enabled = false` for `llama-screen`, `[overlay] enabled = false` for
+  `kraken-lcd`). A missing, stale (default 5 s), future-skewed, wrong-sized or
+  refused file falls back to the built-in dashboard or dial. Readers require a
+  regular, non-world-writable file at the exact size and never follow symlinks.
+- The 1080p overlay replaces the DRM output and the published `frame.rgb`; set
+  `overlay_enabled = true` (and optionally `overlay_frame_path` and
+  `overlay_stale_after_s`, 0.5..=60.0) in `screen.toml`. The LCD overlay uses
+  the compile-time path `/run/llama-bored-overlay/kraken.rgb` and `[overlay]`
+  in `config.toml`. Both units get read-only access via group `llama-overlay`.
+
 **llama-light** (ASUS Aura USB RGB, Corsair STRAFE RGB MK.2 keyboard)
 
 - Maps any snapshot metric (activity, gpu, cpu, cpu_topk (the busiest
@@ -999,6 +1015,7 @@ required. Check a file without starting anything:
 | `[upload] min_interval_s` | Change-mode gap between uploads (floor 10). Re-run `install.sh` after changing it, so `RestartSec` follows |
 | `[snapshot] stale_after_s`, `watch_down_stock_after_s` | When "no data" starts (1 s) and when the stock screen returns (30 s) |
 | `[display] variant`, `rotate_deg` | `a1` (with tokens·24h) or `a3` (dial-first); 0/90/180/270 |
+| `[overlay] enabled`, `stale_after_s` | Opt-in external 320x320 frame from `/run/llama-bored-overlay/kraken.rgb`; off by default, 5 s freshness |
 
 **`light.toml`** (llama-light):
 

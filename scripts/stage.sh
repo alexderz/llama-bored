@@ -229,11 +229,13 @@ assert_packaging_contract() {
 
   local -a required=(
     'SupplementaryGroups=llama-watch'
+    'SupplementaryGroups=llama-overlay'
     'PrivateNetwork=yes'
     'ProcSubset=pid'
     'RestrictAddressFamilies=AF_UNIX'
     'ProtectSystem=strict'
     'ReadOnlyPaths=/sys'
+    'ReadOnlyPaths=-/run/llama-bored-overlay'
     'ProtectKernelTunables=yes'
     'DevicePolicy=closed'
     'ProtectHome=yes'
@@ -287,6 +289,10 @@ assert_packaging_contract() {
   fi
   if ! grep -F -q -x -- 'g llama-view -' "$sys"; then
     echo "stage self-test: sysusers missing the llama-view group" >&2
+    exit 1
+  fi
+  if ! grep -F -q -x -- 'g llama-overlay -' "$sys"; then
+    echo "stage self-test: sysusers missing the llama-overlay group" >&2
     exit 1
   fi
   if ! grep -F -q -x -- 'KERNEL=="vcsa11|vcs11|vcsu11", GROUP="llama-view", MODE="0640"' \
@@ -762,6 +768,7 @@ NotifyAccess=main
 User=llama-screen
 Group=llama-view
 SupplementaryGroups=llama-watch video
+SupplementaryGroups=llama-overlay
 RuntimeDirectory=llama-screen
 RuntimeDirectoryMode=0750
 ExecStart=/usr/local/libexec/llama-bored/llama-screen run --config /etc/llama-bored/screen.toml
@@ -796,6 +803,7 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 ReadOnlyPaths=/run/llama-watch
+ReadOnlyPaths=-/run/llama-bored-overlay
 InaccessiblePaths=/sys
 DevicePolicy=closed
 DeviceAllow=char-drm rw
@@ -870,8 +878,10 @@ assert_screen_contract() {
     echo "stage self-test: llama-screen may open a DRM node and no other device" >&2
     exit 1
   fi
-  if [[ "$(unit_directives "$unit" | grep -E '^ReadOnlyPaths=')" != 'ReadOnlyPaths=/run/llama-watch' ]]; then
-    echo "stage self-test: llama-screen's only read-only host path must be /run/llama-watch" >&2
+  local want_ro
+  want_ro=$'ReadOnlyPaths=/run/llama-watch\nReadOnlyPaths=-/run/llama-bored-overlay'
+  if [[ "$(unit_directives "$unit" | grep -E '^ReadOnlyPaths=')" != "$want_ro" ]]; then
+    echo "stage self-test: llama-screen's only read-only host paths must be /run/llama-watch and -/run/llama-bored-overlay" >&2
     exit 1
   fi
   if ! grep -F -q 'frame_path = "/run/llama-screen/frame.rgb"' "$example"; then
@@ -917,6 +927,7 @@ NotifyAccess=main
 User=kraken-lcd
 Group=kraken-lcd
 SupplementaryGroups=llama-watch
+SupplementaryGroups=llama-overlay
 ExecStart=/usr/local/libexec/llama-bored/kraken-lcd run --config /etc/llama-bored/config.toml
 ExecStop=-/usr/bin/sh -c '/usr/bin/touch /run/kraken-lcd/stop && exec /usr/bin/timeout 5 /usr/bin/tail --pid=${MAINPID} -f /dev/null'
 ExecStopPost=-/usr/local/libexec/llama-bored/kraken-lcd restore-stock --config /etc/llama-bored/config.toml
@@ -955,6 +966,7 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 ReadOnlyPaths=/sys
+ReadOnlyPaths=-/run/llama-bored-overlay
 DevicePolicy=closed
 DeviceAllow=char-usb_device rw
 DeviceAllow=/dev/kraken-lcd/hid rw

@@ -9,6 +9,7 @@ NotifyAccess=main
 User=kraken-lcd
 Group=kraken-lcd
 SupplementaryGroups=llama-watch
+SupplementaryGroups=llama-overlay
 ExecStart=/usr/local/libexec/llama-bored/kraken-lcd run --config /etc/llama-bored/config.toml
 # GitHub #59: a stop asks the writer to leave between uploads, then waits
 # up to 5 s for it, and only then does systemd send SIGTERM. A SIGTERM in the
@@ -59,6 +60,7 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 ReadOnlyPaths=/sys
+ReadOnlyPaths=-/run/llama-bored-overlay
 
 # --- devices: only the Kraken (usbfs + hidraw)
 # SAFETY.md RR7: hidraw is pinned to the one node behind the udev symlink from
